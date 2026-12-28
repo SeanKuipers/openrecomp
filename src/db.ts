@@ -431,6 +431,9 @@ const MIGRATIONS: string[] = [
   /* 14: configurable GLP-1 / shot medication label (default 'Mounjaro' for backward compatibility) */ `
   ALTER TABLE settings ADD COLUMN glp1_medication TEXT NOT NULL DEFAULT 'Mounjaro';
   `,
+  /* 15: a workout's own exercise order (JSON string array of exercise names; empty: template order) */ `
+  ALTER TABLE workout_sessions ADD COLUMN exercise_order TEXT NOT NULL DEFAULT '';
+  `,
 ];
 
 /** Every table with the account's data, in an order that respects foreign keys (export, tests). Not: meta, request_keys. */

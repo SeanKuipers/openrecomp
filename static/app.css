@@ -1476,6 +1476,9 @@ code { font-family: var(--mono); font-size: 0.85em; padding: 1px 6px; border-rad
 .gy-tex { padding: 2px 0; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; }
 .gy-tex.open { padding-bottom: 14px; }
 .gy-tex.ready { box-shadow: inset 3px 0 0 var(--protein); padding-left: 10px; }
+.gy-tex-row { display: flex; align-items: stretch; gap: 2px; }
+.gy-tex-row > .gy-tex-head { flex: 1; min-width: 0; }
+.gy-tex-row > .gy-drag-handle { margin-left: -6px; }
 .gy-tex-head { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 56px; padding: 6px 0; border: 0; background: transparent; text-align: left; cursor: pointer; }
 .gy-tex-head .grow { min-width: 0; }
 .gy-tex-sub { display: block; }
@@ -1563,6 +1566,7 @@ code { font-family: var(--mono); font-size: 0.85em; padding: 1px 6px; border-rad
 .gy-ex { display: flex; flex-direction: column; gap: 10px; }
 .gy-ex.ready { border-color: rgba(45, 212, 168, 0.45); }
 .gy-ex-head { display: flex; align-items: flex-start; gap: 10px; }
+.gy-ex-head > .gy-drag-handle { align-self: flex-start; margin: -7px -4px 0 -8px; }
 .gy-ex-name { font-size: 1.08rem; font-weight: 740; }
 .gy-ex-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
 .gy-prog {
@@ -1631,8 +1635,11 @@ code { font-family: var(--mono); font-size: 0.85em; padding: 1px 6px; border-rad
 
 /* the exercises that are not open: one line each */
 .gy-ex, .gy-line { scroll-margin-top: calc(var(--header-h) + var(--safe-t) + 100px); }
-.gy-line { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 62px; padding: 9px 12px; color: var(--text); text-align: left; cursor: pointer; }
+.gy-line { display: flex; align-items: center; gap: 4px; width: 100%; min-height: 62px; padding: 4px 10px 4px 4px; color: var(--text); }
 .gy-line:hover { border-color: var(--border-strong); }
+.gy-line > .gy-drag-handle { margin-left: -2px; }
+.gy-line-btn { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 6px 4px; border: 0; background: none; color: inherit; text-align: left; font: inherit; cursor: pointer; }
+.gy-line-btn:first-child { padding-left: 8px; }
 .gy-line-mark { display: grid; place-items: center; width: 34px; height: 34px; flex-shrink: 0; border-radius: 11px; background: var(--elev); color: var(--text-2); font-size: 0.86rem; font-weight: 750; }
 .gy-line-mark svg { width: 18px; height: 18px; stroke-width: 3; }
 .gy-line.done .gy-line-mark { background: var(--protein-soft); color: var(--protein); }
@@ -1649,10 +1656,36 @@ code { font-family: var(--mono); font-size: 0.85em; padding: 1px 6px; border-rad
 .gy-cardio-form { margin-top: 12px; padding: 12px; border-radius: var(--radius-sm); background: var(--bg); border: 1px solid var(--border); }
 .gy-finish { border-color: rgba(45, 212, 168, 0.3); }
 
+/* drag-and-reorder (template exercises + active workout): pointer/keyboard driven, state via classes and CSS custom properties */
+.gy-drag-handle { touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab; color: var(--muted); flex-shrink: 0; align-self: center; }
+.gy-drag-handle:hover { color: var(--text); }
+.gy-drag-handle:active { cursor: grabbing; transform: none; }
+.gy-drag-handle svg { width: 20px; height: 20px; }
+body.gy-reordering { user-select: none; -webkit-user-select: none; cursor: grabbing; }
+.gy-drag-list { position: relative; }
+.gy-drag-item { will-change: transform; }
+.gy-drag-shifting { transform: translateY(var(--drag-shift, 0px)); transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.gy-drag-active {
+  position: relative;
+  z-index: 35;
+  transform: translateY(var(--drag-y, 0px)) scale(1.015);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55), 0 0 0 1.5px var(--kcal);
+  background: var(--elev);
+  border-radius: var(--radius);
+  opacity: 0.96;
+  pointer-events: none;
+  transition: box-shadow 120ms ease;
+}
+.gy-tex.gy-drag-active { border-radius: var(--radius-sm); }
+.gy-tpl:has(.gy-drag-active) { overflow: visible; }
+
 @media (max-width: 360px) {
   .gy-set-head, .gy-set { grid-template-columns: 54px minmax(0, 1fr) minmax(0, 1fr) 36px 46px 32px; gap: 4px; }
   .gy-check { width: 46px; }
   .gy-auto span { font-size: 0.74rem; }
+  /* closed exercise lines: a tighter row so the name keeps its room beside the grip on a small phone */
+  .gy-line { gap: 2px; padding: 4px 6px 4px 2px; }
+  .gy-line .gy-drag-handle { width: 32px; min-width: 32px; }
 }
 
 /* ============================================================== body view */

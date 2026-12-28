@@ -617,6 +617,157 @@ test('active workout: one exercise open at a time, the next one a tap away, late
   for (const c of ['.gy-line', '.gy-on', '.gy-timer-next']) assert.ok(read('static/app.css').includes(c), `css: ${c}`);
 });
 
+test('exercise reorder helpers: moveIndex moves one item, computeDropIndex measures each card by its own midpoint', async () => {
+  const { moveIndex, computeDropIndex } = (await import(new URL('../static/js/reorder.js', import.meta.url).href)) as {
+    moveIndex: (list: string[], from: number, to: number) => string[];
+    computeDropIndex: (rects: { top: number; bottom: number; height?: number }[], pointerY: number, from: number) => number;
+  };
+
+  // moveIndex: a new array, never the same one, and the input is left alone.
+  const base = ['a', 'b', 'c', 'd', 'e'];
+  const copy = [...base];
+  const forward = moveIndex(base, 1, 3);
+  assert.deepEqual(forward, ['a', 'c', 'd', 'b', 'e'], 'moving forward');
+  assert.notEqual(forward, base);
+  assert.deepEqual(base, copy, 'the input is not mutated');
+  const backward = moveIndex(base, 3, 1);
+  assert.deepEqual(backward, ['a', 'd', 'b', 'c', 'e'], 'moving backward');
+  assert.notEqual(backward, base);
+  assert.deepEqual(base, copy, 'still not mutated');
+  assert.deepEqual(moveIndex(base, 0, 4), ['b', 'c', 'd', 'e', 'a'], 'first to last');
+  assert.deepEqual(moveIndex(base, 4, 0), ['e', 'a', 'b', 'c', 'd'], 'last to first');
+  const same = moveIndex(base, 2, 2);
+  assert.deepEqual(same, base, 'same index: nothing moves');
+  assert.notEqual(same, base, 'but it is still a copy');
+  for (const [from, to] of [[-1, 2], [0, 5], [5, 0], [2, -1], [0, 10], [10, 0], [1.5, 2], [0, Number.NaN], [0, Number.POSITIVE_INFINITY]] as const) {
+    const r = moveIndex(base, from, to);
+    assert.deepEqual(r, base, `out of bounds or not whole: from ${from} to ${to}`);
+    assert.notEqual(r, base);
+  }
+  assert.deepEqual(moveIndex(['only'], 0, 0), ['only'], 'one item');
+  assert.deepEqual(moveIndex(['only'], 0, 1), ['only'], 'one item, target outside');
+  assert.deepEqual(moveIndex([], 0, 0), [], 'empty list');
+
+  const drop = (rects: { top: number; bottom: number; height?: number }[], pointerY: number, from: number) => computeDropIndex(rects, pointerY, from);
+
+  // Equal heights (60 px rows, midpoints 30/90/150/210).
+  const eq = [0, 60, 120, 180].map((top) => ({ top, bottom: top + 60, height: 60 }));
+  assert.equal(drop(eq, 0, 0), 0, 'own midpoint is skipped');
+  assert.equal(drop(eq, 29, 0), 0);
+  assert.equal(drop(eq, 31, 0), 0, 'the dragged card does not count its own midpoint');
+  assert.equal(drop(eq, 91, 0), 1, 'past the second card midpoint');
+  assert.equal(drop(eq, 151, 0), 2);
+  assert.equal(drop(eq, 211, 0), 3);
+  assert.equal(drop(eq, 40, 2), 1, 'own midpoint skipped, the first card passed');
+  assert.equal(drop(eq, 90, 2), 1, 'exactly on a midpoint has not passed it');
+  assert.equal(drop(eq, 91, 2), 2);
+  assert.equal(drop(eq, -100, 3), 0, 'above the first card');
+  assert.equal(drop(eq, 10_000, 0), 3, 'below the last card');
+
+  // Variable heights: one tall open card (300 px) over short collapsed lines (62 px); midpoints 150/339/409/479.
+  const mixed = [
+    { top: 0, bottom: 300, height: 300 },
+    { top: 308, bottom: 370, height: 62 },
+    { top: 378, bottom: 440, height: 62 },
+    { top: 448, bottom: 510, height: 62 },
+  ];
+  assert.equal(drop(mixed, 149, 1), 0, 'a short line dragged above the tall card midpoint goes to the top');
+  assert.equal(drop(mixed, 151, 1), 1, 'just below the tall midpoint it stays under the tall card');
+  assert.equal(drop(mixed, 340, 0), 1, 'the tall card passes the first short line at its midpoint');
+  assert.equal(drop(mixed, 409, 0), 1, 'not yet past the second short line at exactly its midpoint');
+  assert.equal(drop(mixed, 410, 0), 2, 'a short line gives way at its own middle, not before');
+  assert.equal(drop(mixed, 480, 0), 3, 'down to the bottom');
+  assert.equal(drop(mixed, 149, 3), 0, 'a short line dragged up past the tall card midpoint goes above it');
+  assert.equal(drop(mixed, 151, 3), 1, 'just below the tall midpoint lands right under it');
+  assert.equal(drop(mixed, 340, 3), 2, 'past the first short line, not yet the second');
+  // Without a height, bottom - top is used.
+  const noHeight = [{ top: 0, bottom: 100 }, { top: 100, bottom: 200 }];
+  assert.equal(drop(noHeight, 120, 0), 0);
+  assert.equal(drop(noHeight, 160, 0), 1);
+
+  // Boundaries and tiny lists.
+  const one = [{ top: 10, bottom: 70, height: 60 }];
+  for (const y of [-50, 0, 40, 70, 1000]) assert.equal(drop(one, y, 0), 0, `single item at ${y}`);
+  for (const y of [-50, 0, 123, 1000]) assert.equal(drop([], y, 0), 0, `empty list at ${y}`);
+});
+
+test('exercise reorder: grips, phone reorder and styles are wired up, without inline styles', () => {
+  const read = (p: string) => fs.readFileSync(path.join(ROOT, p), 'utf8');
+  const dom = read('static/js/dom.js');
+  assert.match(dom, /\bgrip:\s*\[/, 'a grip icon for the drag handles');
+  assert.ok(dom.includes('M9 6h.01') && dom.includes('M15 18h.01'), 'the grip icon is the two columns of dots');
+
+  for (const file of ['static/js/views/workouts.js', 'static/js/views/workout.js']) {
+    const src = read(file);
+    assert.match(src, /import \{[^}]*\battachReorder\b[^}]*\} from '\.\.\/reorder\.js'/, `${file}: imports attachReorder from ../reorder.js`);
+    assert.match(src, /import \{[^}]*\bmoveIndex\b[^}]*\} from '\.\.\/reorder\.js'/, `${file}: imports moveIndex from ../reorder.js`);
+    assert.ok(src.includes("'[data-drag-handle]'"), `${file}: listens for the drag handles`);
+    assert.ok(src.includes("'data-drag-handle': '1'"), `${file}: draws the drag handles`);
+    assert.match(src, /gy-drag-handle/, `${file}: the handle is styled`);
+    assert.match(src, /attachReorder\(/, `${file}: attaches the reorder engine`);
+    assert.doesNotMatch(src, /style:|\.style\b|innerHTML/, `${file}: CSP-clean`);
+  }
+
+  const w = read('static/js/views/workout.js');
+  assert.match(w, /reorderOnPhone\(/, 'the phone reorders first');
+  assert.match(w, /send\('POST', `\/api\/workouts\/sessions\/\$\{realId\(id\)\}\/reorder-exercises`, \{ order \}\)/, 'then the server hears about it');
+
+  const css = read('static/app.css');
+  for (const c of ['.gy-drag-handle', '.gy-drag-active', '.gy-drag-shifting', '.gy-tex-row', '.gy-line-btn']) assert.ok(css.includes(c), `css: ${c}`);
+});
+
+test('exercise reorder: reorderOnPhone takes names by position, so two cards with the same name are consumed in turn', async () => {
+  const store = new Map<string, string>();
+  const g = globalThis as any;
+  const had = Object.getOwnPropertyDescriptor(g, 'localStorage');
+  Object.defineProperty(g, 'localStorage', { configurable: true, value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => store.set(k, String(v)), removeItem: (k: string) => store.delete(k) } });
+  try {
+    const gym = (await import(new URL('../static/js/gym-store.js', import.meta.url).href)) as any;
+    gym.startGymStore(7);
+    const ex = (id: number, name: string) => ({ id, name, sets: [], sortOrder: 99 });
+    const names = (d: any) => d.exercises.map((e: any) => e.name);
+    const ids = (d: any) => d.exercises.map((e: any) => e.id);
+
+    // A name listed twice takes the first two cards of that name in turn; the card in between keeps its listed place.
+    const d = { session: { id: 1, exerciseOrder: [] }, exercises: [ex(1, 'Press'), ex(2, 'Row'), ex(3, 'Press'), ex(4, 'Squat')] };
+    gym.reorderOnPhone(d, ['Press', 'Row', 'Press']);
+    assert.deepEqual(ids(d), [1, 2, 3, 4], 'positional: Press #1, Row, Press #2; a name->rank map would have grouped both Press cards first');
+    assert.deepEqual(names(d), ['Press', 'Row', 'Press', 'Squat'], 'Squat was not listed and follows the listed ones');
+    assert.deepEqual(d.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3]);
+    assert.deepEqual(d.session.exerciseOrder, ['Press', 'Row', 'Press'], 'the repeated name is kept, in sync with the server');
+
+    // Case and surrounding spaces do not matter; a listed name that has no card left is simply skipped.
+    const d2 = { session: { id: 2, exerciseOrder: [] }, exercises: [ex(1, 'Press'), ex(2, 'Row'), ex(3, ' press '), ex(4, 'Squat')] };
+    gym.reorderOnPhone(d2, [' press ', 'Squat', 'PRESS', 'PRESS']);
+    assert.deepEqual(ids(d2), [1, 4, 3, 2]);
+    assert.deepEqual(d2.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3]);
+    assert.deepEqual(d2.session.exerciseOrder, ['press', 'Squat', 'PRESS', 'PRESS'], 'trimmed, repeats kept');
+
+    // The kept copy on the phone is in the same order.
+    const kept = JSON.parse(store.get('recomp.gym.7.workout')!);
+    assert.deepEqual(kept.exercises.map((e: any) => e.id), [1, 4, 3, 2]);
+    assert.deepEqual(kept.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3]);
+    assert.deepEqual(kept.session.exerciseOrder, ['press', 'Squat', 'PRESS', 'PRESS']);
+
+    // One exercise: still put in order and numbered when there is something to apply.
+    const one = { session: { id: 3, exerciseOrder: [] }, exercises: [ex(9, 'Only')] };
+    assert.equal(gym.reorderOnPhone(one, [' only ']), one);
+    assert.deepEqual(one.session.exerciseOrder, ['only']);
+    assert.equal(one.exercises[0]!.sortOrder, 0);
+
+    // Nothing to apply (blank names, no names, not a list): the workout is left as it was.
+    const same = { session: { id: 4, exerciseOrder: ['B'] }, exercises: [ex(1, 'A'), ex(2, 'B')] };
+    for (const empty of [[], ['  ', ''], null, undefined, 'A']) assert.equal(gym.reorderOnPhone(same, empty), same);
+    assert.deepEqual(ids(same), [1, 2]);
+    assert.deepEqual(same.session.exerciseOrder, ['B'], 'left alone');
+  } finally {
+    const gym = (await import(new URL('../static/js/gym-store.js', import.meta.url).href)) as any;
+    gym.startGymStore(null);
+    if (had) Object.defineProperty(g, 'localStorage', had);
+    else delete g.localStorage;
+  }
+});
+
 test('rest timer: goes on after the app was closed, and an old one is not picked up', async () => {
   const store = new Map<string, string>();
   const g = globalThis as any;

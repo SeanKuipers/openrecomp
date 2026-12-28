@@ -3,7 +3,7 @@ import http from 'node:http';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { client, login, startServer, TEST_ORIGIN, testEnv, type Server } from './helpers.ts';
 
 testEnv();
@@ -37,9 +37,9 @@ before(async () => {
     return r;
   };
   g.fetch = phoneFetch;
-  outbox = await import(path.join(ROOT, 'static/js/outbox.js'));
+  outbox = await import(pathToFileURL(path.join(ROOT, 'static/js/outbox.js')).href);
   outbox.startOutbox(1);
-  gym = await import(path.join(ROOT, 'static/js/gym-store.js'));
+  gym = await import(pathToFileURL(path.join(ROOT, 'static/js/gym-store.js')).href);
   gym.startGymStore(1);
 });
 after(() => srv.close());
@@ -409,6 +409,147 @@ test('gym: swapping a busy machine works on the phone, and the server ends up wi
   await equal('an added one swapped');
   signal = 'ok';
   await call('DELETE', `/api/workouts/sessions/${outbox.realId(id)}`);
+});
+
+test('gym: reordering exercises without signal arrives in the same order, and set changes do not fold across the reorder', async () => {
+  signal = 'ok';
+  const day = '2026-11-25';
+  const page = await gym.loadGym(day);
+  const template = page.templates.find((t: any) => t.code === 'B');
+  assert.ok(template, 'template B on the kept Gym page');
+  assert.equal(outbox.pending(), 0);
+
+  signal = 'down';
+  const w = await gym.startWorkout(day, template.id);
+  assert.ok(w.id < 0, 'started on the phone, not sent yet');
+  const d = await gym.loadWorkout(w.id);
+  const names = d.exercises.map((e: any) => e.name);
+  assert.ok(names.length >= 5);
+  const order = [names[4]!, names[1]!, names[3]!]; // some of them: the rest keep their relative place after these
+  const target = d.exercises[0].sets[1];
+  const blocker = d.exercises[1].sets[0];
+
+  // One PATCH starts the attempt (so it is marked tried); the next one waits, still foldable, when the reorder goes in.
+  outbox.send('PATCH', `/api/workouts/sets/${blocker.id}`, { reps: 9 });
+  outbox.send('PATCH', `/api/workouts/sets/${target.id}`, { weightKg: 55 });
+
+  gym.reorderOnPhone(d, order);
+  const phone = { names: d.exercises.map((e: any) => e.name), sort: d.exercises.map((e: any) => e.sortOrder) };
+  const unlisted = names.filter((n: string) => !order.some((o: string) => o.toLowerCase() === n.toLowerCase()));
+  assert.deepEqual(phone.names, [...order, ...unlisted], 'listed first, the unlisted after them in their old relative order');
+  assert.deepEqual(phone.sort, phone.names.map((_: unknown, i: number) => i), 'sortOrder follows the new order');
+
+  // While offline, what the phone keeps is already in the new order.
+  const kept = gym.keptWorkout(w.id);
+  assert.deepEqual(kept.exercises.map((e: any) => e.name), phone.names);
+  assert.deepEqual(kept.exercises.map((e: any) => e.sortOrder), phone.sort);
+
+  outbox.send('POST', `/api/workouts/sessions/${outbox.realId(w.id)}/reorder-exercises`, { order });
+  // Set changes on both sides of the reorder: the ones after it fold together, never into the one before it.
+  outbox.send('PATCH', `/api/workouts/sets/${target.id}`, { weightKg: 60, reps: 10, completed: true });
+  outbox.send('PATCH', `/api/workouts/sets/${target.id}`, { reps: 11 });
+
+  assert.equal(outbox.pending(), 5, 'start, two changes, the reorder and the change after it stay apart');
+  const stored = JSON.parse(store.get('recomp.outbox.1') ?? '{}');
+  assert.deepEqual(stored.ops.map((o: any) => `${o.method} ${o.path}`), [
+    'POST /api/workouts/sessions',
+    `PATCH /api/workouts/sets/${blocker.id}`,
+    `PATCH /api/workouts/sets/${target.id}`,
+    `POST /api/workouts/sessions/${w.id}/reorder-exercises`,
+    `PATCH /api/workouts/sets/${target.id}`,
+  ]);
+  assert.deepEqual(stored.ops[2].body, { weightKg: 55 }, 'the change before the reorder is kept as it was');
+  assert.deepEqual(stored.ops[4].body, { weightKg: 60, reps: 11, completed: true }, 'the changes after it fold together');
+  assert.deepEqual(gym.keptWorkout(w.id).exercises.map((e: any) => e.name), phone.names, 'queuing changes leaves the kept order alone');
+
+  // Nothing leaves the phone while there is no signal.
+  assert.equal(await outbox.settled(300), false);
+  assert.equal(outbox.pending(), 5);
+  assert.equal(gym.keptWorkout(w.id).exercises[0].name, phone.names[0], 'still reordered on the phone');
+
+  // Signal back: all of it arrives, and the server's order is exactly the phone's.
+  signal = 'ok';
+  assert.equal(await outbox.settled(3000), true);
+  assert.equal(outbox.pending(), 0);
+  const id = outbox.realId(w.id);
+  assert.ok(id > 0);
+  const server = (await call('GET', `/api/workouts/sessions/${id}`)).data;
+  assert.deepEqual(server.session.exerciseOrder, order);
+  assert.deepEqual(server.exercises.map((e: any) => e.name), phone.names, 'the server order matches the phone');
+  assert.deepEqual(server.exercises.map((e: any) => e.sortOrder), phone.sort, 'the server sortOrder matches the phone');
+  const sets = server.exercises.flatMap((e: any) => e.sets);
+  const done = sets.filter((s: any) => s.id === outbox.realId(target.id));
+  assert.equal(done.length, 1);
+  assert.deepEqual([done[0].weightKg, done[0].reps, done[0].completed], [60, 11, true], 'what was typed last after the reorder counts');
+  assert.equal(sets.find((s: any) => s.id === outbox.realId(blocker.id)).reps, 9);
+
+  await call('DELETE', `/api/workouts/sessions/${id}`);
+  gym.finishOnPhone(null);
+});
+
+test('gym: swapping a reordered stand-in takes its place above the template card on the phone and the server alike', async () => {
+  signal = 'ok';
+  const day = '2026-11-27';
+  const page = await gym.loadGym(day);
+  const template = page.templates.find((t: any) => t.code === 'B');
+  assert.ok(template && template.exercises.length >= 3);
+  const original = template.exercises[0];
+  const standIn = 'Dumbbell Press';
+  const third = 'Cable Fly';
+  assert.ok(!template.exercises.some((e: any) => [standIn, third].includes(e.name)), 'names that are not already in this workout');
+
+  signal = 'down';
+  const w = await gym.startWorkout(day, template.id);
+  assert.ok(w.id < 0, 'started on the phone, not sent yet');
+  const d = await gym.loadWorkout(w.id);
+  const tick = (set: any, body: object) => outbox.send('PATCH', `/api/workouts/sets/${set.id}`, Object.assign(set, body, { completed: true }) && { ...body, completed: true });
+  const swap = (ex: any, to: string) => {
+    const templateExerciseId = ex.templateExerciseId || null;
+    const { name, sets } = gym.swapOnPhone(d, ex, to);
+    outbox.send('POST', `/api/workouts/sessions/${w.id}/swap-exercise`, { from: ex.name, to: name, templateExerciseId, sets });
+    return d.exercises.find((x: any) => x.name === name);
+  };
+
+  // Tick set 1 of the first exercise, so the card keeps a done set when it is swapped.
+  const first = d.exercises.find((x: any) => x.name === original.name);
+  assert.ok(first);
+  tick(first.sets[0], { weightKg: 50, reps: 8 });
+
+  // Swap it to a stand-in: the done set stays with the original, the pending sets move to the stand-in.
+  const stand = swap(first, standIn);
+  assert.equal(stand.name, standIn);
+  assert.equal(stand.swappedFrom, original.name);
+  assert.deepEqual(d.exercises.slice(0, 2).map((x: any) => x.name), [original.name, standIn], 'template card first, stand-in after it');
+
+  // Drag the stand-in above the original card.
+  const order = [standIn, original.name, ...d.exercises.filter((x: any) => x !== stand && x.name !== original.name).map((x: any) => x.name)];
+  gym.reorderOnPhone(d, order);
+  outbox.send('POST', `/api/workouts/sessions/${w.id}/reorder-exercises`, { order });
+  assert.deepEqual(d.exercises.slice(0, 2).map((x: any) => x.name), [standIn, original.name]);
+  assert.deepEqual(d.exercises.map((x: any) => x.sortOrder), d.exercises.map((_: unknown, i: number) => i));
+  assert.deepEqual(d.session.exerciseOrder, order, 'the phone keeps the custom order it sent');
+
+  // Swap the stand-in again: nothing was done under it, so the third exercise takes its (reordered) place, not the slot's end.
+  const moved = swap(stand, third);
+  assert.equal(moved.name, third);
+  assert.deepEqual(d.exercises.slice(0, 2).map((x: any) => x.name), [third, original.name], 'the new card stays above the original card');
+
+  // Nothing leaves the phone while there is no signal.
+  assert.equal(await outbox.settled(300), false);
+  assert.equal(outbox.pending(), 5);
+
+  // Signal back: the server ends up with the same cards in the same order.
+  signal = 'ok';
+  assert.equal(await outbox.settled(3000), true);
+  assert.equal(outbox.pending(), 0);
+  const id = outbox.realId(w.id);
+  const server = (await call('GET', `/api/workouts/sessions/${id}`)).data;
+  assert.deepEqual(d.exercises.map((e: any) => e.name), server.exercises.map((e: any) => e.name), 'phone and server card order match');
+  assert.deepEqual(d.session.exerciseOrder, server.session.exerciseOrder, 'and the stored exerciseOrder too');
+  assert.deepEqual(server.exercises.slice(0, 2).map((e: any) => e.name), [third, original.name]);
+  assert.equal(server.exercises.find((e: any) => e.name === original.name).sets.filter((s: any) => s.completed).length, 1, 'the done set stayed with the original exercise');
+  await call('DELETE', `/api/workouts/sessions/${id}`);
+  gym.finishOnPhone(null);
 });
 
 test('gym: the phone and the server suggest the same next weight', async () => {

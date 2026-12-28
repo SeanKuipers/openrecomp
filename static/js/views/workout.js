@@ -9,9 +9,10 @@
  */
 import { del, get, localDate, patch, post } from '../api.js';
 import { buildQuery, busy, buzz, card, confirmTap, dateDay, empty, exerciseGuide, field, fmt, h, icon, numVal, openSheet, plural, segmented, toast, unitInput } from '../dom.js';
-import { catalogExercises, extraExercise, finishOnPhone, keepNote, keepWorkout, knownExercises, loadWorkout, refreshCatalog, refreshKnown, swapOnPhone } from '../gym-store.js';
+import { catalogExercises, extraExercise, finishOnPhone, keepNote, keepWorkout, knownExercises, loadWorkout, refreshCatalog, refreshKnown, reorderOnPhone, swapOnPhone } from '../gym-store.js';
 import { equipmentOf, muscleStrip, musclesFor, warmUpFor } from '../muscles.js';
-import { onOutbox, send, sentPath, settled, tempId } from '../outbox.js';
+import { onOutbox, realId, send, sentPath, settled, tempId } from '../outbox.js';
+import { attachReorder, moveIndex } from '../reorder.js';
 import { openTrend, prOf, recap, setsText, withSets } from '../strength.js';
 import * as timer from '../timer.js';
 
@@ -444,6 +445,8 @@ export default async function render(ctx) {
       h(
         'div',
         { class: 'gy-ex-head' },
+        d.exercises.length > 1 &&
+          h('button', { type: 'button', class: 'btn btn-ghost btn-sm btn-icon gy-drag-handle', 'data-drag-handle': '1', 'aria-label': `Reorder ${ex.name}`, 'aria-keyshortcuts': 'ArrowUp ArrowDown', title: 'Drag or use arrow keys to reorder' }, icon('grip')),
         h('div', { class: 'grow' }, h('h3', { class: 'gy-ex-name' }, ex.name), h('div', { class: 'gy-ex-meta num' }, h('span', { class: 'badge' }, target), !isExtra && h('span', { class: 'badge' }, icon('timer'), restLabel(ex.restSeconds)), p?.incrementKg && !isExtra ? h('span', { class: 'faint tiny' }, `+${fmt(p.incrementKg, 2)} kg steps`) : null)),
         h('div', { class: 'gy-ex-tools' }, trendBtn, swapBtn),
       ),
@@ -523,12 +526,18 @@ export default async function render(ctx) {
       ? didText(done)
       : [`${plural(working.length, 'set')}`, first?.weightKg != null && `${w(first.weightKg)} kg`, first?.reps != null && `${first.reps} reps`].filter(Boolean).join(' · ');
     return h(
-      'button',
-      { type: 'button', class: ['card', 'gy-line', isDone && 'done'], 'aria-expanded': 'false', onclick: () => openExercise(ex) },
-      h('span', { class: 'gy-line-mark num' }, isDone ? icon('check') : done.length ? `${done.length}/${ex.sets.length}` : String(d.exercises.indexOf(ex) + 1)),
-      h('span', { class: 'gy-line-main' }, h('span', { class: 'gy-line-name' }, ex.name), h('span', { class: 'gy-line-sub num' }, sub)),
-      ex.readyToProgress && !done.length ? h('span', { class: 'badge protein' }, icon('trendUp'), `+${fmt(ex.progression.incrementKg, 2)} kg`) : null,
-      icon('chevronDown', 'gy-chev'),
+      'div',
+      { class: ['card', 'gy-line', isDone && 'done'] },
+      d.exercises.length > 1 &&
+        h('button', { type: 'button', class: 'btn btn-ghost btn-sm btn-icon gy-drag-handle', 'data-drag-handle': '1', 'aria-label': `Reorder ${ex.name}`, 'aria-keyshortcuts': 'ArrowUp ArrowDown', title: 'Drag or use arrow keys to reorder' }, icon('grip')),
+      h(
+        'button',
+        { type: 'button', class: 'gy-line-btn', 'aria-expanded': 'false', onclick: () => openExercise(ex) },
+        h('span', { class: 'gy-line-mark num' }, isDone ? icon('check') : done.length ? `${done.length}/${ex.sets.length}` : String(d.exercises.indexOf(ex) + 1)),
+        h('span', { class: 'gy-line-main' }, h('span', { class: 'gy-line-name' }, ex.name), h('span', { class: 'gy-line-sub num' }, sub)),
+        ex.readyToProgress && !done.length ? h('span', { class: 'badge protein' }, icon('trendUp'), `+${fmt(ex.progression.incrementKg, 2)} kg`) : null,
+        icon('chevronDown', 'gy-chev'),
+      ),
     );
   }
   function drawExercises() {
@@ -536,6 +545,25 @@ export default async function render(ctx) {
       ...(d.exercises.length ? d.exercises.map((ex) => (showAll || ex.name === openName ? exerciseCard(ex) : exerciseLine(ex))) : [card({}, empty('gym', 'No exercises yet', 'Add an exercise below to start logging sets.'))]),
     );
   }
+
+  /* Reorder exercises by dragging the grip (or with the keyboard on it): phone first, then the server. */
+  const stopReorder = attachReorder(exHost, {
+    itemSelector: ':scope > .gy-ex, :scope > .gy-line',
+    handleSelector: '[data-drag-handle]',
+    isDisabled: () => Boolean(d.session.completedAt) || d.exercises.length < 2,
+    onReorder: (from, to, meta) => {
+      if (from === to || completed() || d.exercises.length < 2) return;
+      saveAllNow();
+      const next = moveIndex(d.exercises, from, to);
+      const order = next.map((e) => e.name);
+      reorderOnPhone(d, order);
+      drawExercises();
+      timer.refresh();
+      send('POST', `/api/workouts/sessions/${realId(id)}/reorder-exercises`, { order });
+      if (meta?.via === 'keyboard') exHost.children[to]?.querySelector('[data-drag-handle]')?.focus();
+    },
+  });
+  ctx.onCleanup(stopReorder);
   const allBtn = h('button', {
     type: 'button',
     class: 'btn btn-ghost btn-sm gy-all',

@@ -961,6 +961,445 @@ test('workouts: renaming a template exercise mid-workout leaves sets swapped to 
   assert.equal((await call('DELETE', `/api/workouts/sessions/${sid}`)).status, 200);
 });
 
+test('workouts: reorder exercises in progress, with an extra exercise moved to the top, and the order stays after finishing', async () => {
+  const start = await call('POST', '/api/workouts/sessions', { templateCode: 'A', date: '2026-12-14' });
+  assert.equal(start.status, 201);
+  const sid = start.data.session.id;
+  const templateNames = start.data.exercises.map((e: any) => e.name);
+  assert.deepEqual(start.data.session.exerciseOrder, [], 'template order until the workout is reordered');
+
+  // An exercise that is in no template, done once (finishing a workout drops planned sets that were never done).
+  const extra = await call('POST', `/api/workouts/sessions/${sid}/sets`, { exerciseName: 'Cable Curl', weightKg: 15, reps: 12, completed: true });
+  assert.equal(extra.status, 201);
+  const before = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(before.exercises.map((e: any) => e.name), [...templateNames, 'Cable Curl'], 'an extra exercise comes last');
+
+  const order = ['Cable Curl', 'Lat Pulldown', 'Hack Squat', 'Machine Chest Press', 'Cable Tricep Pushdown', 'LifeFitness Leg Curl', 'Cable Lateral Raises'];
+  const re = await call('POST', `/api/workouts/sessions/${sid}/reorder-exercises`, { order });
+  assert.equal(re.status, 200);
+  assert.deepEqual(re.data.session.exerciseOrder, order);
+  assert.deepEqual(re.data.exercises.map((e: any) => e.name), order);
+  assert.deepEqual(re.data.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3, 4, 5, 6], 'sortOrder runs 0..n-1 in the new order');
+  assert.deepEqual(re.data.exercises.find((e: any) => e.name === 'Hack Squat').sets.map((s: any) => s.setNumber), [1, 2, 3], 'sets stay with their exercise');
+  assert.equal(re.data.exercises.find((e: any) => e.name === 'Cable Curl').sets[0].weightKg, 15, 'the extra exercise moved to the top with its set');
+
+  const got = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(got.exercises.map((e: any) => e.name), order, 'GET returns the reordered list');
+  assert.deepEqual(got.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3, 4, 5, 6]);
+  assert.deepEqual((await call('GET', '/api/workouts')).data.templates.find((t: any) => t.code === 'A').exercises.map((e: any) => e.name), templateNames, 'the template order is not changed');
+
+  // Finished: the workout keeps its own order.
+  const done = await call('PATCH', `/api/workouts/sessions/${sid}`, { completed: true });
+  assert.equal(done.status, 200);
+  assert.ok(done.data.session.completedAt);
+  const after = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(after.session.exerciseOrder, order);
+  assert.deepEqual(after.exercises.map((e: any) => e.name), order, 'the custom order persists after finishing');
+  assert.deepEqual(after.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3, 4, 5, 6]);
+  const hist = (await call('GET', '/api/workouts')).data.history.find((h: any) => h.id === sid);
+  assert.deepEqual(hist.exerciseOrder, order, 'history lists the finished workout with its order');
+  assert.equal((await call('DELETE', `/api/workouts/sessions/${sid}`)).status, 200);
+});
+
+test('workouts: partial exercise order keeps repeats, ignores unmatched entries, and refuses bad reorders', async () => {
+  const start = await call('POST', '/api/workouts/sessions', { templateCode: 'A', date: '2026-12-14' });
+  const sid = start.data.session.id;
+  const url = `/api/workouts/sessions/${sid}/reorder-exercises`;
+
+  // Only some exercises listed: they come first in that order (any spelling), the rest follow in their previous relative order.
+  // Repeats are kept as sent (trimmed): entries that match a card already placed simply match nothing on read.
+  const partial = await call('POST', url, { order: ['  cable tricep pushdown ', 'HACK SQUAT', 'Hack Squat', 'CABLE TRICEP PUSHDOWN'] });
+  assert.equal(partial.status, 200);
+  assert.deepEqual(partial.data.session.exerciseOrder, ['cable tricep pushdown', 'HACK SQUAT', 'Hack Squat', 'CABLE TRICEP PUSHDOWN'], 'trimmed, repeats kept');
+  assert.deepEqual(partial.data.exercises.map((e: any) => e.name), ['Cable Tricep Pushdown', 'Hack Squat', 'Machine Chest Press', 'Lat Pulldown', 'LifeFitness Leg Curl', 'Cable Lateral Raises']);
+  assert.deepEqual(partial.data.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3, 4, 5], 'each card is listed once, renumbered 0..n-1');
+  assert.equal(partial.data.exercises.find((e: any) => e.name === 'Hack Squat').templateExerciseId, start.data.exercises.find((e: any) => e.name === 'Hack Squat').templateExerciseId, 'the first matching card takes the entry');
+
+  // Names that are in no card are allowed in the order and simply match nothing.
+  const unknown = await call('POST', url, { order: ['Not In This Workout', 'Lat Pulldown'] });
+  assert.equal(unknown.status, 200);
+  assert.deepEqual(unknown.data.exercises.map((e: any) => e.name), ['Lat Pulldown', 'Hack Squat', 'Machine Chest Press', 'LifeFitness Leg Curl', 'Cable Lateral Raises', 'Cable Tricep Pushdown']);
+  assert.deepEqual(unknown.data.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3, 4, 5]);
+
+  // Bad orders are refused with 400 and leave the stored order alone.
+  const saved = ['Not In This Workout', 'Lat Pulldown'];
+  for (const body of [
+    undefined,
+    {},
+    { order: null },
+    { order: [] },
+    { order: 'Lat Pulldown' },
+    { order: { 0: 'Lat Pulldown' } },
+    { order: [''] },
+    { order: ['   '] },
+    { order: [42] },
+    { order: ['Lat Pulldown', ''] },
+    { order: ['Lat Pulldown', 7] },
+    { order: ['x'.repeat(121)] },
+    { order: Array.from({ length: 101 }, (_, i) => `Exercise ${i + 1}`) },
+  ]) {
+    const r = await call('POST', url, body);
+    assert.equal(r.status, 400, `refused: ${JSON.stringify(body)}`);
+  }
+  assert.equal((await call('POST', '/api/workouts/sessions/999999/reorder-exercises', { order: ['Hack Squat'] })).status, 404, 'no such session');
+  const still = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(still.session.exerciseOrder, saved);
+  assert.equal(still.exercises[0].name, 'Lat Pulldown');
+
+  // A finished workout cannot be reordered.
+  await call('PATCH', `/api/workouts/sessions/${sid}`, { completed: true });
+  const late = await call('POST', url, { order: ['Hack Squat'] });
+  assert.equal(late.status, 409);
+  const finished = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(finished.session.exerciseOrder, saved, 'the refused reorder changed nothing');
+  assert.equal((await call('DELETE', `/api/workouts/sessions/${sid}`)).status, 200);
+});
+
+test('workouts: swaps follow a custom exercise order, keeping done sets and putting the new exercise in place', async () => {
+  const start = await call('POST', '/api/workouts/sessions', { templateCode: 'A', date: '2026-12-14' });
+  const sid = start.data.session.id;
+  const url = `/api/workouts/sessions/${sid}`;
+  const hack = start.data.exercises.find((e: any) => e.name === 'Hack Squat');
+  const lat = start.data.exercises.find((e: any) => e.name === 'Lat Pulldown');
+  const order = ['Cable Tricep Pushdown', 'Lat Pulldown', 'Hack Squat', 'Machine Chest Press', 'Cable Lateral Raises', 'LifeFitness Leg Curl'];
+  assert.equal((await call('POST', `${url}/reorder-exercises`, { order })).status, 200);
+
+  // Nothing done yet in the slot: the swapped-in exercise takes its place in the custom order.
+  const unstarted = await call('POST', `${url}/swap-exercise`, { from: 'Lat Pulldown', to: 'Plate Loaded Leg Press', templateExerciseId: lat.templateExerciseId });
+  assert.equal(unstarted.status, 200);
+  assert.deepEqual(unstarted.data.session.exerciseOrder, ['Cable Tricep Pushdown', 'Plate Loaded Leg Press', 'Hack Squat', 'Machine Chest Press', 'Cable Lateral Raises', 'LifeFitness Leg Curl']);
+  assert.deepEqual(unstarted.data.exercises.map((e: any) => e.name), ['Cable Tricep Pushdown', 'Plate Loaded Leg Press', 'Hack Squat', 'Machine Chest Press', 'Cable Lateral Raises', 'LifeFitness Leg Curl']);
+  const lp = unstarted.data.exercises[1];
+  assert.deepEqual([lp.name, lp.swappedFrom, lp.templateExerciseId, lp.sets.length], ['Plate Loaded Leg Press', 'Lat Pulldown', lat.templateExerciseId, 3]);
+  assert.ok(!unstarted.data.exercises.some((e: any) => e.name === 'Lat Pulldown'));
+
+  // One set done in the slot: it stays with the old exercise, the new one is listed right after it.
+  await call('PATCH', `/api/workouts/sets/${hack.sets[0].id}`, { weightKg: 100, reps: 8, completed: true });
+  const partial = await call('POST', `${url}/swap-exercise`, { from: 'Hack Squat', to: 'Goblet Squat', templateExerciseId: hack.templateExerciseId });
+  assert.equal(partial.status, 200);
+  const expected = ['Cable Tricep Pushdown', 'Plate Loaded Leg Press', 'Hack Squat', 'Goblet Squat', 'Machine Chest Press', 'Cable Lateral Raises', 'LifeFitness Leg Curl'];
+  assert.deepEqual(partial.data.session.exerciseOrder, expected);
+  assert.deepEqual(partial.data.exercises.map((e: any) => e.name), expected);
+  assert.deepEqual(partial.data.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3, 4, 5, 6]);
+  const kept = partial.data.exercises[2];
+  assert.deepEqual([kept.name, kept.swappedFrom], ['Hack Squat', null]);
+  assert.deepEqual(kept.sets.map((s: any) => [s.setNumber, s.weightKg, s.reps, s.completed]), [[1, 100, 8, true]], 'the done set stays with the exercise it was done on');
+  const goblet = partial.data.exercises[3];
+  assert.deepEqual([goblet.name, goblet.swappedFrom, goblet.templateExerciseId], ['Goblet Squat', 'Hack Squat', hack.templateExerciseId]);
+  assert.deepEqual(goblet.sets.map((s: any) => [s.setNumber, s.completed, s.templateExerciseId]), [[1, false, hack.templateExerciseId], [2, false, hack.templateExerciseId]]);
+
+  const got = (await call('GET', url)).data;
+  assert.deepEqual(got.exercises.map((e: any) => e.name), expected);
+  assert.equal((await call('DELETE', url)).status, 200);
+});
+
+test('workouts: renaming a template exercise follows a custom order in progress', async () => {
+  const start = await call('POST', '/api/workouts/sessions', { templateCode: 'A', date: '2026-12-14' });
+  const sid = start.data.session.id;
+  const url = `/api/workouts/sessions/${sid}`;
+  const tplA = (await call('GET', '/api/workouts')).data.templates.find((t: any) => t.code === 'A');
+  const hack = tplA.exercises.find((e: any) => e.name === 'Hack Squat');
+  const cp = tplA.exercises.find((e: any) => e.name === 'Machine Chest Press');
+  const order = ['Cable Lateral Raises', 'Lat Pulldown', 'Hack Squat', 'Cable Tricep Pushdown', 'Machine Chest Press', 'LifeFitness Leg Curl'];
+  assert.equal((await call('POST', `${url}/reorder-exercises`, { order })).status, 200);
+
+  // Nothing done yet: the renamed exercise takes the old name's place.
+  assert.equal((await call('PATCH', `/api/workouts/exercises/${hack.id}`, { name: 'Pendulum Squat' })).status, 200);
+  let d = (await call('GET', url)).data;
+  const renamed = ['Cable Lateral Raises', 'Lat Pulldown', 'Pendulum Squat', 'Cable Tricep Pushdown', 'Machine Chest Press', 'LifeFitness Leg Curl'];
+  assert.deepEqual(d.session.exerciseOrder, renamed);
+  assert.deepEqual(d.exercises.map((e: any) => e.name), renamed, 'the renamed exercise stays in its reordered slot');
+  assert.equal(d.exercises[2].sets.length, 3, 'the planned sets follow the new name');
+
+  // A done set stays under the old name: the renamed card comes right before it, where the old card was.
+  const cpStart = start.data.exercises.find((e: any) => e.name === 'Machine Chest Press');
+  await call('PATCH', `/api/workouts/sets/${cpStart.sets[0].id}`, { weightKg: 40, reps: 10, completed: true });
+  assert.equal((await call('PATCH', `/api/workouts/exercises/${cp.id}`, { name: 'Hammer Strength Chest Press' })).status, 200);
+  d = (await call('GET', url)).data;
+  const both = ['Cable Lateral Raises', 'Lat Pulldown', 'Pendulum Squat', 'Cable Tricep Pushdown', 'Hammer Strength Chest Press', 'Machine Chest Press', 'LifeFitness Leg Curl'];
+  assert.deepEqual(d.session.exerciseOrder, both);
+  assert.deepEqual(d.exercises.map((e: any) => e.name), both);
+  assert.deepEqual(d.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3, 4, 5, 6]);
+  const hs = d.exercises[4];
+  assert.deepEqual([hs.name, hs.swappedFrom, hs.sets.length, hs.sets.every((s: any) => !s.completed)], ['Hammer Strength Chest Press', null, 2, true], 'the planned sets follow the rename');
+  const mc = d.exercises[5];
+  assert.deepEqual([mc.name, mc.swappedFrom], ['Machine Chest Press', 'Hammer Strength Chest Press']);
+  assert.deepEqual(mc.sets.map((s: any) => [s.weightKg, s.reps, s.completed]), [[40, 10, true]], 'the done set stays with the old name');
+
+  // Put the template back; the workout keeps following it.
+  assert.equal((await call('PATCH', `/api/workouts/exercises/${hack.id}`, { name: 'Hack Squat' })).status, 200);
+  assert.equal((await call('PATCH', `/api/workouts/exercises/${cp.id}`, { name: 'Machine Chest Press' })).status, 200);
+  d = (await call('GET', url)).data;
+  assert.deepEqual(d.exercises.map((e: any) => e.name), ['Cable Lateral Raises', 'Lat Pulldown', 'Hack Squat', 'Cable Tricep Pushdown', 'Machine Chest Press', 'LifeFitness Leg Curl']);
+  assert.equal(d.exercises[4].sets.length, 3, 'the done and planned sets are one card again');
+  assert.equal((await call('DELETE', url)).status, 200);
+});
+
+test('workouts: a workout started on the phone stores its exercise order and applies it right away', async () => {
+  const tplA = (await call('GET', '/api/workouts')).data.templates.find((t: any) => t.code === 'A');
+  const order = ['Cable Tricep Pushdown', 'Machine Chest Press', 'Hack Squat'];
+  const sets = tplA.exercises.map((ex: any, i: number) => ({ templateExerciseId: ex.id, exerciseName: ex.name, setNumber: 1, weightKg: 20 + i * 5, reps: 8 }));
+  const phone = await call('POST', '/api/workouts/sessions', {
+    date: '2026-12-14',
+    templateId: tplA.id,
+    templateCode: 'A',
+    templateName: tplA.name,
+    startedAt: new Date().toISOString(),
+    sets,
+    exerciseOrder: order,
+  });
+  assert.equal(phone.status, 201);
+  const expected = ['Cable Tricep Pushdown', 'Machine Chest Press', 'Hack Squat', 'Lat Pulldown', 'LifeFitness Leg Curl', 'Cable Lateral Raises'];
+  assert.deepEqual(phone.data.session.exerciseOrder, order, 'stored as sent');
+  assert.deepEqual(phone.data.exercises.map((e: any) => e.name), expected, 'listed first, the rest in template order');
+  assert.deepEqual(phone.data.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3, 4, 5]);
+  assert.equal(phone.data.setIds.length, sets.length);
+  for (const ex of phone.data.exercises) {
+    assert.equal(ex.sets.length, 1, `${ex.name}: its planned set`);
+    assert.equal(ex.sets[0].completed, false);
+    assert.equal(ex.sets[0].weightKg, 20 + tplA.exercises.findIndex((t: any) => t.name === ex.name) * 5, `${ex.name}: the weight planned on the phone`);
+  }
+  const got = (await call('GET', `/api/workouts/sessions/${phone.data.session.id}`)).data;
+  assert.deepEqual(got.exercises.map((e: any) => e.name), expected);
+  assert.equal((await call('DELETE', `/api/workouts/sessions/${phone.data.session.id}`)).status, 200);
+
+  // An empty order on the phone is ignored: template order as before.
+  const plain = await call('POST', '/api/workouts/sessions', { date: '2026-12-14', templateId: tplA.id, templateCode: 'A', templateName: tplA.name, sets, exerciseOrder: [] });
+  assert.equal(plain.status, 201);
+  assert.deepEqual(plain.data.session.exerciseOrder, []);
+  assert.deepEqual(plain.data.exercises.map((e: any) => e.name), tplA.exercises.map((e: any) => e.name), 'template order');
+  assert.equal((await call('DELETE', `/api/workouts/sessions/${plain.data.session.id}`)).status, 200);
+});
+
+test('workouts: reordering with an Idempotency-Key answers the same on a repeat, without reordering again', async () => {
+  const start = await call('POST', '/api/workouts/sessions', { templateCode: 'A', date: '2026-12-14' });
+  const sid = start.data.session.id;
+  const url = `/api/workouts/sessions/${sid}/reorder-exercises`;
+  const post = (body: unknown, key: string) =>
+    fetch(srv.base + url, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: TEST_ORIGIN, 'Idempotency-Key': key }, body: JSON.stringify(body) });
+  const first = await post({ order: ['Lat Pulldown', 'Hack Squat'] }, 'reorder-key-0001');
+  assert.equal(first.status, 200);
+  const firstBody = await first.text();
+  // Sent again with the same key (even with another order in the body): the cached answer, and the workout is left as it was.
+  const again = await post({ order: ['Cable Tricep Pushdown', 'Machine Chest Press'] }, 'reorder-key-0001');
+  assert.equal(again.status, 200);
+  assert.equal(await again.text(), firstBody, 'identical cached response');
+  const d = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(d.session.exerciseOrder, ['Lat Pulldown', 'Hack Squat'], 'the repeat did not apply the new order');
+  assert.deepEqual(d.exercises.slice(0, 2).map((e: any) => e.name), ['Lat Pulldown', 'Hack Squat']);
+  const badKey = await fetch(srv.base + url, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: TEST_ORIGIN, 'Idempotency-Key': 'bad key!' }, body: JSON.stringify({ order: ['Hack Squat'] }) });
+  assert.equal(badKey.status, 400, 'a malformed key is refused');
+
+  // Another session is another request: the same key cannot be used there.
+  const other = await call('POST', '/api/workouts/sessions', { templateCode: 'A', date: '2026-12-14', sets: [] });
+  assert.equal(other.status, 201);
+  assert.notEqual(other.data.session.id, sid);
+  const otherUrl = `/api/workouts/sessions/${other.data.session.id}/reorder-exercises`;
+  const reused = await fetch(srv.base + otherUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: TEST_ORIGIN, 'Idempotency-Key': 'reorder-key-0001' }, body: JSON.stringify({ order: ['Lat Pulldown', 'Hack Squat'] }) });
+  assert.equal(reused.status, 400, 'a key used for another request is refused');
+  assert.deepEqual((await call('GET', `/api/workouts/sessions/${other.data.session.id}`)).data.session.exerciseOrder, []);
+  assert.equal((await call('DELETE', `/api/workouts/sessions/${other.data.session.id}`)).status, 200);
+  assert.equal((await call('DELETE', `/api/workouts/sessions/${sid}`)).status, 200);
+});
+
+test('workouts: exercises sharing a name are reordered positionally, and renames keep each card in its place', async () => {
+  const tpl = await call('POST', '/api/workouts/templates', {
+    code: 'DUP',
+    name: 'Duplicate names',
+    exercises: [
+      { name: 'Barbell Row', repMin: 8, repMax: 12 },
+      { name: 'Bicep Curl', repMin: 8, repMax: 12 },
+      { name: 'Dumbbell Row', repMin: 8, repMax: 12 },
+      { name: 'Tricep Pushdown', repMin: 8, repMax: 12 },
+    ],
+  });
+  assert.equal(tpl.status, 201);
+  const [row1, curl, row3, tri] = tpl.data.exercises;
+  // Two template exercises now share a name.
+  assert.equal((await call('PATCH', `/api/workouts/exercises/${row3.id}`, { name: 'Barbell Row' })).status, 200);
+
+  const start = await call('POST', '/api/workouts/sessions', { templateId: tpl.data.id, date: '2026-12-14' });
+  assert.equal(start.status, 201);
+  const sid = start.data.session.id;
+  const url = `/api/workouts/sessions/${sid}/reorder-exercises`;
+  assert.deepEqual(
+    start.data.exercises.map((e: any) => [e.name, e.templateExerciseId]),
+    [['Barbell Row', row1.id], ['Bicep Curl', curl.id], ['Barbell Row', row3.id], ['Tricep Pushdown', tri.id]],
+  );
+  const row3Set = start.data.exercises.find((e: any) => e.templateExerciseId === row3.id).sets[0];
+
+  // Drag Tricep Pushdown between the two Barbell Rows: each "Barbell Row" entry takes the next card with that name.
+  const order = ['Barbell Row', 'Tricep Pushdown', 'Barbell Row', 'Bicep Curl'];
+  const re = await call('POST', url, { order });
+  assert.equal(re.status, 200);
+  assert.deepEqual(re.data.session.exerciseOrder, order);
+  assert.deepEqual(
+    re.data.exercises.map((e: any) => [e.name, e.templateExerciseId]),
+    [['Barbell Row', row1.id], ['Tricep Pushdown', tri.id], ['Barbell Row', row3.id], ['Bicep Curl', curl.id]],
+    'the two same-named exercises stay apart, in positional order',
+  );
+  assert.deepEqual(re.data.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3]);
+  assert.ok(re.data.exercises.every((e: any) => e.sets.length === 3 && e.sets.every((s: any) => s.templateExerciseId === e.templateExerciseId)), 'every card keeps its own sets');
+
+  // A single entry takes only the first matching card; the rest keep their previous relative order.
+  const partial = await call('POST', url, { order: ['Barbell Row'] });
+  assert.equal(partial.status, 200);
+  assert.deepEqual(partial.data.exercises.map((e: any) => e.templateExerciseId), [row1.id, curl.id, row3.id, tri.id]);
+  // More repeats than cards: kept as sent, and the extra entries simply match nothing.
+  const repeats = await call('POST', url, { order: ['Bicep Curl', 'Barbell Row', 'Barbell Row', 'Barbell Row'] });
+  assert.equal(repeats.status, 200);
+  assert.deepEqual(repeats.data.session.exerciseOrder, ['Bicep Curl', 'Barbell Row', 'Barbell Row', 'Barbell Row']);
+  assert.deepEqual(
+    repeats.data.exercises.map((e: any) => [e.name, e.templateExerciseId]),
+    [['Bicep Curl', curl.id], ['Barbell Row', row1.id], ['Barbell Row', row3.id], ['Tricep Pushdown', tri.id]],
+  );
+  assert.equal((await call('POST', url, { order: Array.from({ length: 101 }, () => 'Barbell Row') })).status, 400, 'the 100-entry cap counts repeats');
+  assert.equal((await call('POST', url, { order: ['Barbell Row', 'Barbell Row', 'Bicep Curl', 'Tricep Pushdown'] })).status, 200);
+
+  // Rename the second Barbell Row: only its own place in the order changes; the first keeps its entry and place.
+  assert.equal((await call('PATCH', `/api/workouts/exercises/${row3.id}`, { name: 'Pendlay Row' })).status, 200);
+  let d = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(d.session.exerciseOrder, ['Barbell Row', 'Pendlay Row', 'Bicep Curl', 'Tricep Pushdown']);
+  assert.deepEqual(d.exercises.map((e: any) => e.templateExerciseId), [row1.id, row3.id, curl.id, tri.id]);
+
+  // Rename it back: it lines up with the other Barbell Row again.
+  assert.equal((await call('PATCH', `/api/workouts/exercises/${row3.id}`, { name: 'Barbell Row' })).status, 200);
+  d = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(d.session.exerciseOrder, ['Barbell Row', 'Barbell Row', 'Bicep Curl', 'Tricep Pushdown']);
+
+  // One set of the second Barbell Row done, then renamed: the new name (planned sets) goes before it, the done set
+  // keeps the old name, and the other Barbell Row stays at the top.
+  assert.equal((await call('PATCH', `/api/workouts/sets/${row3Set.id}`, { completed: true, weightKg: 50, reps: 8 })).status, 200);
+  assert.equal((await call('PATCH', `/api/workouts/exercises/${row3.id}`, { name: 'Pendlay Row' })).status, 200);
+  d = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(d.session.exerciseOrder, ['Barbell Row', 'Pendlay Row', 'Barbell Row', 'Bicep Curl', 'Tricep Pushdown']);
+  assert.deepEqual(
+    d.exercises.map((e: any) => [e.name, e.templateExerciseId, e.swappedFrom]),
+    [
+      ['Barbell Row', row1.id, null],
+      ['Pendlay Row', row3.id, null],
+      ['Barbell Row', row3.id, 'Pendlay Row'],
+      ['Bicep Curl', curl.id, null],
+      ['Tricep Pushdown', tri.id, null],
+    ],
+  );
+  assert.deepEqual(d.exercises[1].sets.map((s: any) => s.completed), [false, false], 'planned sets follow the rename');
+  assert.deepEqual(d.exercises[2].sets.map((s: any) => [s.id, s.completed]), [[row3Set.id, true]], 'the done set stays under the old name');
+
+  // Clean up the test template and workout.
+  assert.equal((await call('DELETE', `/api/workouts/sessions/${sid}`)).status, 200);
+  assert.equal((await call('DELETE', `/api/workouts/templates/${tpl.data.id}`)).status, 200);
+});
+
+test('workouts: renaming a template exercise never touches a free workout (or another template) with an exercise of the same name', async () => {
+  const templates = (await call('GET', '/api/workouts')).data.templates;
+  const tplA = templates.find((t: any) => t.code === 'A');
+  const tplB = templates.find((t: any) => t.code === 'B');
+  const hack = tplA.exercises.find((e: any) => e.name === 'Hack Squat');
+
+  // An active free workout (no template) with an extra exercise named like template A's exercise, reordered.
+  const free = await call('POST', '/api/workouts/sessions', { empty: true, date: '2026-12-14' });
+  assert.equal(free.status, 201);
+  const freeId = free.data.session.id;
+  assert.equal(free.data.session.templateId, null);
+  const doneSet = await call('POST', `/api/workouts/sessions/${freeId}/sets`, { exerciseName: 'Hack Squat', weightKg: 80, reps: 8, completed: true });
+  const plannedSet = await call('POST', `/api/workouts/sessions/${freeId}/sets`, { exerciseName: 'Hack Squat', weightKg: 85, reps: 8, completed: false });
+  assert.equal((await call('POST', `/api/workouts/sessions/${freeId}/sets`, { exerciseName: 'Cable Curl', weightKg: 15, reps: 12, completed: true })).status, 201);
+  const freeOrder = ['Cable Curl', 'Hack Squat'];
+  assert.equal((await call('POST', `/api/workouts/sessions/${freeId}/reorder-exercises`, { order: freeOrder })).status, 200);
+
+  // A workout of another template (B) with a free extra exercise of that name: also not template A's exercise.
+  const onB = await call('POST', '/api/workouts/sessions', { templateId: tplB.id, date: '2026-12-14', sets: [] });
+  assert.equal(onB.status, 201);
+  const bId = onB.data.session.id;
+  assert.equal((await call('POST', `/api/workouts/sessions/${bId}/sets`, { exerciseName: 'Hack Squat', weightKg: 70, reps: 8, completed: true })).status, 201);
+  const bOrder = ['Hack Squat', ...onB.data.exercises.map((e: any) => e.name)];
+  assert.equal((await call('POST', `/api/workouts/sessions/${bId}/reorder-exercises`, { order: bOrder })).status, 200);
+
+  // A workout of template A itself does follow the rename, in its reordered place.
+  const onA = await call('POST', '/api/workouts/sessions', { templateId: tplA.id, date: '2026-12-14', sets: [] });
+  assert.equal(onA.status, 201);
+  const aId = onA.data.session.id;
+  const aOrder = ['Cable Tricep Pushdown', 'Hack Squat', 'Machine Chest Press', 'Lat Pulldown', 'LifeFitness Leg Curl', 'Cable Lateral Raises'];
+  assert.equal((await call('POST', `/api/workouts/sessions/${aId}/reorder-exercises`, { order: aOrder })).status, 200);
+
+  assert.equal((await call('PATCH', `/api/workouts/exercises/${hack.id}`, { name: 'Pendulum Squat' })).status, 200);
+
+  const f = (await call('GET', `/api/workouts/sessions/${freeId}`)).data;
+  assert.deepEqual(f.session.exerciseOrder, freeOrder, 'the free workout keeps its order');
+  assert.deepEqual(f.exercises.map((e: any) => [e.name, e.sortOrder]), [['Cable Curl', 0], ['Hack Squat', 1]], 'its exercises are not renamed');
+  assert.deepEqual(f.exercises[1].sets.map((s: any) => [s.id, s.exerciseName, s.completed]), [[doneSet.data.id, 'Hack Squat', true], [plannedSet.data.id, 'Hack Squat', false]], 'its done and planned sets are untouched');
+  assert.equal((await call('GET', `/api/workouts/sessions/${freeId}`)).data.session.exerciseOrder.includes('Pendulum Squat'), false);
+
+  const b = (await call('GET', `/api/workouts/sessions/${bId}`)).data;
+  assert.deepEqual(b.session.exerciseOrder, bOrder, 'a workout of another template keeps its order');
+  assert.deepEqual([b.exercises[0].name, b.exercises[0].sortOrder, b.exercises[0].sets[0].weightKg], ['Hack Squat', 0, 70], 'the extra exercise of the same name stays first and unchanged');
+
+  const a = (await call('GET', `/api/workouts/sessions/${aId}`)).data;
+  assert.deepEqual(a.session.exerciseOrder, ['Cable Tricep Pushdown', 'Pendulum Squat', 'Machine Chest Press', 'Lat Pulldown', 'LifeFitness Leg Curl', 'Cable Lateral Raises'], 'the template A workout follows the rename');
+  assert.deepEqual(a.exercises.map((e: any) => e.name), a.session.exerciseOrder);
+
+  // Put the template back: the template A workout follows again.
+  assert.equal((await call('PATCH', `/api/workouts/exercises/${hack.id}`, { name: 'Hack Squat' })).status, 200);
+  const back = (await call('GET', `/api/workouts/sessions/${aId}`)).data;
+  assert.deepEqual(back.session.exerciseOrder, aOrder);
+  assert.equal((await call('GET', `/api/workouts/sessions/${freeId}`)).data.session.exerciseOrder.join('|'), freeOrder.join('|'));
+
+  assert.equal((await call('DELETE', `/api/workouts/sessions/${freeId}`)).status, 200);
+  assert.equal((await call('DELETE', `/api/workouts/sessions/${bId}`)).status, 200);
+  assert.equal((await call('DELETE', `/api/workouts/sessions/${aId}`)).status, 200);
+});
+
+test('workouts: deleting the last set of a reordered extra exercise removes it from the order, and re-adding it appends it', async () => {
+  const start = await call('POST', '/api/workouts/sessions', { templateCode: 'A', date: '2026-12-14' });
+  const sid = start.data.session.id;
+  const url = `/api/workouts/sessions/${sid}/reorder-exercises`;
+  const templateNames = start.data.exercises.map((e: any) => e.name);
+
+  // An extra exercise (in no template) with two sets, moved to the top of the workout.
+  const s1 = await call('POST', `/api/workouts/sessions/${sid}/sets`, { exerciseName: 'Cable Curl', weightKg: 15, reps: 12, completed: true });
+  const s2 = await call('POST', `/api/workouts/sessions/${sid}/sets`, { exerciseName: 'Cable Curl', weightKg: 17.5, reps: 10, completed: false });
+  assert.equal(s1.status, 201);
+  assert.equal(s2.status, 201);
+  const order = ['Cable Curl', ...templateNames];
+  assert.equal((await call('POST', url, { order })).status, 200);
+
+  // Deleting one of its two sets keeps it in the order (it still has a card).
+  assert.equal((await call('DELETE', `/api/workouts/sets/${s1.data.id}`)).status, 200);
+  let d = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(d.session.exerciseOrder, order, 'still listed while a set remains');
+  assert.deepEqual(d.exercises.map((e: any) => e.name), order);
+
+  // Deleting its last set removes its name from the order: the empty extra card is gone, the template order stays.
+  assert.equal((await call('DELETE', `/api/workouts/sets/${s2.data.id}`)).status, 200);
+  d = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(d.session.exerciseOrder, templateNames, 'the empty extra exercise left the order');
+  assert.deepEqual(d.exercises.map((e: any) => e.name), templateNames);
+  assert.deepEqual(d.exercises.map((e: any) => e.sortOrder), [0, 1, 2, 3, 4, 5]);
+
+  // Adding that exercise again appends it at the end, like the app does.
+  assert.equal((await call('POST', `/api/workouts/sessions/${sid}/sets`, { exerciseName: 'Cable Curl', weightKg: 20, reps: 10, completed: true })).status, 201);
+  d = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(d.session.exerciseOrder, templateNames, 'the stored order was pruned');
+  assert.deepEqual(d.exercises.map((e: any) => e.name), [...templateNames, 'Cable Curl'], 're-added at the end');
+  assert.equal(d.exercises.at(-1).sortOrder, 6);
+
+  // A template exercise of the workout keeps its order entry even with no sets left: it is still a card.
+  const cp = d.exercises.find((e: any) => e.name === 'Machine Chest Press');
+  for (const s of cp.sets) assert.equal((await call('DELETE', `/api/workouts/sets/${s.id}`)).status, 200);
+  d = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.ok(d.session.exerciseOrder.includes('Machine Chest Press'), 'a template exercise stays in the order');
+  assert.ok(d.exercises.some((e: any) => e.name === 'Machine Chest Press' && e.sets.length === 0));
+
+  // A finished workout keeps its order when a set is deleted (reopening it does not resurrect a stale entry).
+  const extra = d.exercises.at(-1);
+  assert.equal((await call('PATCH', `/api/workouts/sessions/${sid}`, { completed: true })).status, 200);
+  assert.equal((await call('DELETE', `/api/workouts/sets/${extra.sets[0].id}`)).status, 200);
+  const finished = (await call('GET', `/api/workouts/sessions/${sid}`)).data;
+  assert.deepEqual(finished.session.exerciseOrder, templateNames, 'a finished workout order is unchanged');
+  assert.equal((await call('DELETE', `/api/workouts/sessions/${sid}`)).status, 200);
+});
+
 test('biometrics: upsert a day, series with rolling average and lean mass', async () => {
   const days = [
     ['2026-12-07', 79.8],
@@ -1464,10 +1903,10 @@ test('migrations 4–6: hydration table/goal, foods.barcode, pantry_items; migra
   const { migrate } = await import('../src/db.ts');
   const d = new DatabaseSync(':memory:');
   migrate(d);
-  assert.equal((d.prepare('PRAGMA user_version').get() as any).user_version, 14);
+  assert.equal((d.prepare('PRAGMA user_version').get() as any).user_version, 15);
   // Re-running is a no-op.
   migrate(d);
-  assert.equal((d.prepare('PRAGMA user_version').get() as any).user_version, 14);
+  assert.equal((d.prepare('PRAGMA user_version').get() as any).user_version, 15);
   // A new database (no settings row while migration 7 runs) starts with no supplements.
   assert.equal((d.prepare('SELECT COUNT(*) AS n FROM supplements').get() as any).n, 0);
   const cols = (d.prepare('PRAGMA table_info(hydration_logs)').all() as any[]).map((c) => c.name);

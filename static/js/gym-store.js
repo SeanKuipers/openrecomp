@@ -160,10 +160,14 @@ export function extraExercise(name) {
 export function swapOnPhone(d, ex, to) {
   const slotId = ex.templateExerciseId || 0;
   const slotName = slotId ? (ex.swappedFrom ?? ex.name) : null;
+  const fromIdx = d.exercises.indexOf(ex);
+  const fromName = ex.name;
   const known = knownExercises().find((x) => same(x.name, to));
   const cat = known ? null : catalogExercises().find((x) => same(x.name, to));
   const name = slotName && same(slotName, to) ? slotName : (known?.name ?? cat?.name ?? to);
   let into = d.exercises.find((x) => same(x.name, name) && (slotId ? x.templateExerciseId === slotId : !x.swappedFrom));
+  const stays = ex.sets.some((s) => s.completed);
+  const reordered = Array.isArray(d.session?.exerciseOrder) && d.session.exerciseOrder.length > 0;
   if (!into) {
     // The range of the slot counts for an exercise that has none of its own.
     const slot = ex.swappedFrom ? knownExercises().find((x) => same(x.name, slotName))?.settings : ex.repMax ? ex : null;
@@ -172,9 +176,20 @@ export function swapOnPhone(d, ex, to) {
     into = slotId
       ? { ...exerciseFor(name, { targetSets: ex.targetSets, repMin, repMax, restSeconds }), id: slotId, templateId: ex.templateId, sortOrder: ex.sortOrder, templateExerciseId: slotId, swappedFrom: same(name, slotName) ? null : slotName }
       : extraExercise(name);
-    // The exercise of the template comes first in its place, the ones done instead after it.
     const there = (x) => (slotId ? x.templateExerciseId === slotId : x === ex);
-    d.exercises.splice(slotId && !into.swappedFrom ? d.exercises.findIndex(there) : d.exercises.findLastIndex(there) + 1, 0, into);
+    if (!reordered) {
+      // No custom order yet (template order): the exercise of the template comes first in its place, the ones done instead after it.
+      const at = slotId && !into.swappedFrom ? d.exercises.findIndex(there) : d.exercises.findLastIndex(there) + 1;
+      d.exercises.splice(at, 0, into);
+    } else if (stays) {
+      // Reordered, and ex keeps its done sets: the new card goes right after it (as insertAfterInOrder on the server).
+      d.exercises.splice(Math.max(0, fromIdx + 1), 0, into);
+    } else if (fromIdx >= 0) {
+      // Reordered, and nothing stays under ex: the new card takes its place (as renameInOrder on the server).
+      d.exercises.splice(fromIdx, 1, into);
+    } else {
+      d.exercises.push(into);
+    }
   }
   const moved = ex.sets.filter((s) => !s.completed);
   const p = slotId ? into.progression : progressionOf({ targetSets: moved.length, repMin: 8, repMax: 12, ...known?.settings }, known?.stepKg ?? stepFor(name), into.previous);
@@ -185,8 +200,96 @@ export function swapOnPhone(d, ex, to) {
   });
   into.sets.push(...moved);
   ex.sets = ex.sets.filter((s) => s.completed);
-  if (!ex.sets.length) d.exercises.splice(d.exercises.indexOf(ex), 1);
+  const kept = ex.sets.length > 0;
+  if (!kept) {
+    const at = d.exercises.indexOf(ex);
+    if (at >= 0) d.exercises.splice(at, 1);
+  }
+  // A custom order of this workout follows the swap exactly as swapExercise does on the server.
+  if (reordered) {
+    const order = d.session.exerciseOrder;
+    const next = kept ? insertAfterName(order, fromName, name) : replaceNameInOrder(order, fromName, name);
+    d.session.exerciseOrder = next;
+    if (next.length) {
+      d.exercises = orderedExercises(d.exercises, next);
+      d.exercises.forEach((x, i) => {
+        if (x) x.sortOrder = i;
+      });
+    }
+  }
   return { name, sets: moved.map(({ weightKg, reps }) => ({ weightKg, reps })) };
+}
+
+/** `order` without blanks, each name trimmed; repeated names stay (an order can name two cards that share a name). */
+function cleanOrder(order) {
+  return order.map((n) => String(n ?? '').trim()).filter(Boolean);
+}
+
+/**
+ * The exercises in `order`: each listed name takes the first card of that name not taken before (so two cards with the
+ * same name are matched one after the other, as applyExerciseOrder on the server does), the rest follow in their old
+ * relative order. Always a new array, and every card lands in it once.
+ */
+function orderedExercises(exercises, order) {
+  const used = new Array(exercises.length).fill(false);
+  const out = [];
+  for (const name of order) {
+    const key = String(name ?? '').trim().toLowerCase();
+    if (!key) continue;
+    const i = exercises.findIndex((ex, j) => !used[j] && String(ex?.name ?? '').trim().toLowerCase() === key);
+    if (i < 0) continue;
+    used[i] = true;
+    out.push(exercises[i]);
+  }
+  exercises.forEach((ex, i) => {
+    if (!used[i]) out.push(ex);
+  });
+  return out;
+}
+
+/** The server's renameInOrder: `from` gives way to `to`, keeping one entry per name (case-insensitive, first place). */
+function replaceNameInOrder(order, from, to) {
+  const fromKey = from.trim().toLowerCase();
+  const out = [];
+  const seen = new Set();
+  for (const raw of order) {
+    const name = String(raw ?? '').trim();
+    const next = name.toLowerCase() === fromKey ? to : name;
+    const key = next.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(next);
+  }
+  return out;
+}
+
+/** The server's insertAfterInOrder: `name` right after `after`, unless `name` is already listed. */
+function insertAfterName(order, after, name) {
+  const key = (x) => String(x ?? '').trim().toLowerCase();
+  if (order.some((x) => key(x) === key(name))) return order;
+  const at = order.findIndex((x) => key(x) === key(after));
+  if (at < 0) return order;
+  return [...order.slice(0, at + 1), name, ...order.slice(at + 1)];
+}
+
+/**
+ * Reorder the exercises of a workout on the phone, as reorderSessionExercises / applyExerciseOrder in src/workouts.ts
+ * do on the server: `order` is the list of exercise names as the new order. Names match without case or surrounding
+ * spaces and are taken in turn (a name listed twice takes two cards of that name), and an exercise `order` doesn't
+ * mention (added by hand on another screen, say) keeps its relative place after the listed ones rather than vanishing.
+ * Updates sortOrder, session.exerciseOrder and the kept copy, and returns d.
+ */
+export function reorderOnPhone(d, order) {
+  if (!d || !Array.isArray(d.exercises) || !Array.isArray(order)) return d;
+  const clean = cleanOrder(order);
+  if (!clean.length) return d;
+  d.exercises = orderedExercises(d.exercises, clean);
+  d.exercises.forEach((ex, i) => {
+    if (ex) ex.sortOrder = i;
+  });
+  if (d.session) d.session.exerciseOrder = clean;
+  keepWorkout(d);
+  return d;
 }
 
 /** When the server last answered with the Gym page: starting a workout right after that doesn't ask again. */
@@ -253,7 +356,7 @@ export async function startWorkout(date, templateId = null, on = date) {
     }));
     return { ...ex, pr: ex.pr ?? null, templateExerciseId: ex.id, swappedFrom: null, sets };
   });
-  const session = { id, templateId, templateCode: t?.code ?? '', templateName: t?.name ?? 'Free workout', sessionDate: on, startedAt: new Date().toISOString(), completedAt: null, notes: '' };
+  const session = { id, templateId, templateCode: t?.code ?? '', templateName: t?.name ?? 'Free workout', sessionDate: on, startedAt: new Date().toISOString(), completedAt: null, notes: '', exerciseOrder: [] };
   const d = { session, exercises, cardio: [], summary: { workingSets: 0, volumeKg: 0, cardioMin: 0 } };
   keepWorkout(d);
   const sets = exercises.flatMap((e) => e.sets);

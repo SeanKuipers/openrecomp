@@ -23,7 +23,18 @@ export type TemplateExercise = {
   incrementKg: number | null;
   sortOrder: number;
 };
-export type Session = { id: number; templateId: number | null; templateCode: string; templateName: string; sessionDate: string; startedAt: string; completedAt: string | null; notes: string };
+export type Session = {
+  id: number;
+  templateId: number | null;
+  templateCode: string;
+  templateName: string;
+  sessionDate: string;
+  startedAt: string;
+  completedAt: string | null;
+  notes: string;
+  /** Custom order of exercise names for this workout (empty: template order, then extras). */
+  exerciseOrder: string[];
+};
 export type WorkoutSet = {
   id: number;
   sessionId: number;
@@ -292,18 +303,63 @@ export function updateExercise(id: number, body: Record<string, unknown>): Templ
   const repMax = Number(f.rep_max ?? cur.repMax);
   if (repMin > repMax) throw badRequest('repMin must not be above repMax');
   const cols = Object.keys(f);
+  const renamed = f.name != null && String(f.name).toLowerCase() !== cur.name.toLowerCase();
+  const newName = String(f.name ?? '');
   tx(() => {
-    if (cols.length) run(`UPDATE template_exercises SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`, ...Object.values(f), id);
     // A rename swaps the exercise: the planned (not yet done) sets of a workout in progress follow it, so what is
     // logged there counts for the new exercise's history (history is by name), not the old one's. Sets already
     // swapped to another exercise for that session only ("machine busy") keep their exercise.
-    if (f.name != null && String(f.name).toLowerCase() !== cur.name.toLowerCase()) {
+    //
+    // A workout in progress with its own exercise order follows the rename too, but only when the workout belongs to
+    // the exercise (it uses this exercise's template, or holds sets of it). A free workout with an exercise that
+    // merely has the same name is never touched. The order entry of this exercise's own card gives way to the new
+    // name in place when nothing was done under the old one; else the new name (planned sets) is put right before
+    // it, and the card holding the sets already done keeps the old name.
+    const orderUpdates: { sessionId: number; order: string[] }[] = [];
+    if (renamed) {
+      const oldKey = cur.name.toLowerCase();
+      // Planned before anything changes: which entry of each workout's order shows this exercise's card.
+      const rows = all<{ id: number }>(
+        `SELECT id FROM workout_sessions
+         WHERE completed_at IS NULL AND exercise_order != ''
+           AND (template_id = ? OR EXISTS (SELECT 1 FROM workout_sets x WHERE x.session_id = workout_sessions.id AND x.template_exercise_id = ?))`,
+        cur.templateId,
+        id,
+      );
+      for (const row of rows) {
+        const session = getSessionRow(row.id);
+        const order = session.exerciseOrder;
+        if (!order.some((n) => n.toLowerCase() === oldKey)) continue;
+        // Positional matching (see applyExerciseOrder) tells which entry shows this exercise's own card.
+        const at = orderIndexOf(
+          sessionExercisesInTemplateOrder(session),
+          order,
+          (ex) => ex.swappedFrom === null && (ex.templateExerciseId === id || (ex.templateExerciseId === 0 && ex.sets.some((x) => x.templateExerciseId === id))),
+        );
+        if (at < 0) continue;
+        // Done sets that stay under the old name: ones of this exercise, or free sets this exercise's card holds.
+        const done = Number(
+          get<{ n: number }>(
+            `SELECT COUNT(*) AS n FROM workout_sets
+             WHERE session_id = ? AND completed = 1 AND exercise_name = ? COLLATE NOCASE AND (template_exercise_id = ? OR template_exercise_id IS NULL)`,
+            row.id,
+            cur.name,
+            id,
+          )?.n ?? 0,
+        );
+        const next = done > 0 ? insertBeforeInOrder(order, at, newName) : renameInOrder(order, at, newName);
+        if (JSON.stringify(next) !== JSON.stringify(order)) orderUpdates.push({ sessionId: row.id, order: next });
+      }
+    }
+    if (cols.length) run(`UPDATE template_exercises SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`, ...Object.values(f), id);
+    if (renamed) {
       run(
         'UPDATE workout_sets SET exercise_name = ? WHERE template_exercise_id = ? AND exercise_name = ? COLLATE NOCASE AND completed = 0 AND session_id IN (SELECT id FROM workout_sessions WHERE completed_at IS NULL)',
-        f.name,
+        newName,
         id,
         cur.name,
       );
+      for (const u of orderUpdates) run('UPDATE workout_sessions SET exercise_order = ? WHERE id = ?', JSON.stringify(u.order), u.sessionId);
     }
   });
   return getExercise(id);
@@ -505,12 +561,12 @@ function swapTarget(slot: TemplateExercise | null, name: string, setCount: numbe
 
 export function lastCompletedSession(): Session | null {
   const r = get('SELECT * FROM workout_sessions WHERE completed_at IS NOT NULL ORDER BY session_date DESC, completed_at DESC, id DESC LIMIT 1');
-  return r ? toApi<Session>(r) : null;
+  return r ? sessionFromRow(r) : null;
 }
 
 export function activeSessionRow(): Session | null {
   const r = get('SELECT * FROM workout_sessions WHERE completed_at IS NULL ORDER BY started_at DESC, id DESC LIMIT 1');
-  return r ? toApi<Session>(r) : null;
+  return r ? sessionFromRow(r) : null;
 }
 
 export function suggestedNext() {
@@ -530,10 +586,123 @@ export function workoutsThisWeek(date: string): { done: number; goal: number; we
 
 /* ---------------- sessions ---------------- */
 
+/** How many exercise names a session's custom order can hold, and how long each may be. */
+const MAX_ORDERED_EXERCISES = 100;
+const MAX_ORDERED_NAME = 120;
+
+/** A workout_sessions row as the API shows it, `exercise_order` parsed into `exerciseOrder`. */
+type SessionRow = Omit<Session, 'exerciseOrder'> & { exerciseOrder?: string | null };
+function sessionFromRow(r: Record<string, unknown>): Session {
+  const { exerciseOrder, ...rest } = toApi<SessionRow>(r);
+  return { ...rest, exerciseOrder: parseExerciseOrder(exerciseOrder) };
+}
+
+/**
+ * A session's stored exercise order (`exercise_order` is a JSON string array of exercise names): trimmed, non-empty
+ * names, or [] when empty or not valid JSON.
+ */
+export function parseExerciseOrder(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(data)) return [];
+  const names: string[] = [];
+  for (const item of data) {
+    if (typeof item !== 'string') continue;
+    const name = item.trim();
+    if (name) names.push(name);
+  }
+  return names;
+}
+
+/**
+ * A valid exercise order from a request body: 1–100 names, each a string, trimmed non-empty and at most 120
+ * characters. Repeats are kept (two exercises can share a name; see applyExerciseOrder).
+ */
+function cleanExerciseOrder(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_ORDERED_EXERCISES) return null;
+  const names: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') return null;
+    const name = item.trim();
+    if (!name || name.length > MAX_ORDERED_NAME) return null;
+    names.push(name);
+  }
+  return names.length ? names : null;
+}
+
+/** The first exercise not placed yet whose name matches `rawName` (trimmed, case-insensitive), or -1. */
+function takeMatching<T extends { name: string }>(exercises: T[], used: boolean[], rawName: string): number {
+  const key = rawName.trim().toLowerCase();
+  if (!key) return -1;
+  return exercises.findIndex((ex, i) => !used[i] && ex.name.trim().toLowerCase() === key);
+}
+
+/**
+ * The exercises in a session's custom order: those listed in `order` first (in that order), anything not listed
+ * after them in its original relative order. Each entry of `order` takes, by name (trimmed, case-insensitively), the
+ * first exercise not placed yet with that name — positional matching, so exercises that share a name can be ordered
+ * just like any others; entries that match no remaining exercise are ignored. Every card's `sortOrder` becomes its
+ * final index (0…n-1).
+ */
+export function applyExerciseOrder<T extends { name: string; sortOrder: number }>(exercises: T[], order: string[]): T[] {
+  if (!order.length) return exercises;
+  const used = new Array<boolean>(exercises.length).fill(false);
+  const result: T[] = [];
+  for (const rawName of order) {
+    const idx = takeMatching(exercises, used, rawName);
+    if (idx < 0) continue;
+    used[idx] = true;
+    result.push(exercises[idx]!);
+  }
+  for (let i = 0; i < exercises.length; i++) if (!used[i]) result.push(exercises[i]!);
+  return result.map((ex, i) => ({ ...ex, sortOrder: i }));
+}
+
+/**
+ * The index in `order` that positional matching (see applyExerciseOrder) gives to the exercise `match` picks, or -1
+ * when that exercise is not listed (an order may list only some exercises, repeat names, or name absent ones).
+ */
+function orderIndexOf<T extends { name: string }>(exercises: T[], order: string[], match: (ex: T) => boolean): number {
+  const used = new Array<boolean>(exercises.length).fill(false);
+  for (let k = 0; k < order.length; k++) {
+    const idx = takeMatching(exercises, used, order[k]!);
+    if (idx < 0) continue;
+    used[idx] = true;
+    if (match(exercises[idx]!)) return k;
+  }
+  return -1;
+}
+
+/**
+ * Replaces the exercise at `at` in an exercise order with `name` (its card was renamed), leaving every other entry —
+ * including repeated names — exactly as it was.
+ */
+function renameInOrder(order: string[], at: number, name: string): string[] {
+  if (at < 0 || at >= order.length) return order;
+  return order.map((x, i) => (i === at ? name : x));
+}
+
+/** Inserts `name` right before the exercise at `at` in an exercise order (which stays where it is). */
+function insertBeforeInOrder(order: string[], at: number, name: string): string[] {
+  if (at < 0 || at >= order.length) return order;
+  return [...order.slice(0, at), name, ...order.slice(at)];
+}
+
+/** Inserts `name` right after the exercise at `at` in an exercise order (which stays where it is). */
+function insertAfterInOrder(order: string[], at: number, name: string): string[] {
+  if (at < 0 || at >= order.length) return order;
+  return [...order.slice(0, at + 1), name, ...order.slice(at + 1)];
+}
+
 export function getSessionRow(id: number): Session {
   const r = get('SELECT * FROM workout_sessions WHERE id = ?', id);
   if (!r) throw notFound('no such session');
-  return toApi<Session>(r);
+  return sessionFromRow(r);
 }
 
 /** An exercise card of a session: its sets, last time's sets, the progression hint and the PR baseline to beat. */
@@ -550,14 +719,11 @@ export type SessionExercise = TemplateExercise & {
 };
 
 /**
- * The session with its exercises (template order, a swapped-in exercise in its slot, then anything extra), sets,
- * last time's sets, PR baselines and cardio.
+ * A session's exercise cards before its own exercise order is applied: template order (a swapped-in exercise right
+ * after its slot's own card), then anything extra by first appearance of its sets.
  */
-export function sessionDetail(id: number) {
-  const session = getSessionRow(id);
+function buildSessionExercises(session: Session, sets: WorkoutSet[]): SessionExercise[] {
   const finished = session.completedAt ? session : null;
-  const sets = all('SELECT * FROM workout_sets WHERE session_id = ? ORDER BY set_number, id', id).map((r) => toApi<WorkoutSet>(r));
-  const cardio = all('SELECT * FROM workout_cardio WHERE session_id = ? ORDER BY phase DESC, id', id).map((r) => toApi<Cardio>(r));
   const templateExercises = session.templateId != null ? all('SELECT * FROM template_exercises WHERE template_id = ? ORDER BY sort_order, id', session.templateId).map(exerciseRow) : [];
   const used = new Set<number>();
   const lower = (x: string) => x.toLowerCase();
@@ -568,17 +734,17 @@ export function sessionDetail(id: number) {
     // Sets kept in this slot under another name were swapped for this session only ("machine busy").
     const mine = own.filter((s) => lower(s.exerciseName) === lower(ex.name));
     const swappedNames = [...new Set(own.filter((s) => lower(s.exerciseName) !== lower(ex.name)).map((s) => s.exerciseName))];
-    if (mine.length || !swappedNames.length) exercises.push({ ...withProgress(ex, id, finished), templateExerciseId: ex.id, swappedFrom: null, pr: exerciseBests(ex.name, session), sets: mine });
+    if (mine.length || !swappedNames.length) exercises.push({ ...withProgress(ex, session.id, finished), templateExerciseId: ex.id, swappedFrom: null, pr: exerciseBests(ex.name, session), sets: mine });
     for (const name of swappedNames) {
       const list = own.filter((s) => s.exerciseName === name);
-      exercises.push({ ...withProgress(swapTarget(ex, name, list.length), id, finished), templateExerciseId: ex.id, swappedFrom: ex.name, pr: exerciseBests(name, session), sets: list });
+      exercises.push({ ...withProgress(swapTarget(ex, name, list.length), session.id, finished), templateExerciseId: ex.id, swappedFrom: ex.name, pr: exerciseBests(name, session), sets: list });
     }
   }
   // Sets of exercises not (or no longer) in the template.
   const extraNames = [...new Set(sets.filter((s) => !used.has(s.id)).map((s) => s.exerciseName))];
   for (const name of extraNames) {
     const own = sets.filter((s) => !used.has(s.id) && s.exerciseName === name);
-    const previous = previousPerformance(name, id, finished);
+    const previous = previousPerformance(name, session.id, finished);
     const cat = catalogExerciseNamed(name);
     const vUrl = cat?.videoUrl ?? '';
     exercises.push({
@@ -604,10 +770,28 @@ export function sessionDetail(id: number) {
       sets: own,
     });
   }
+  return exercises;
+}
+
+/** A session's cards in template/extra order, before its custom `exerciseOrder` is applied (read from the database). */
+function sessionExercisesInTemplateOrder(session: Session): SessionExercise[] {
+  const sets = all('SELECT * FROM workout_sets WHERE session_id = ? ORDER BY set_number, id', session.id).map((r) => toApi<WorkoutSet>(r));
+  return buildSessionExercises(session, sets);
+}
+
+/**
+ * The session with its exercises (the session's own order when it has one, else template order, a swapped-in
+ * exercise in its slot, then anything extra), sets, last time's sets, PR baselines and cardio.
+ */
+export function sessionDetail(id: number) {
+  const session = getSessionRow(id);
+  const sets = all('SELECT * FROM workout_sets WHERE session_id = ? ORDER BY set_number, id', id).map((r) => toApi<WorkoutSet>(r));
+  const cardio = all('SELECT * FROM workout_cardio WHERE session_id = ? ORDER BY phase DESC, id', id).map((r) => toApi<Cardio>(r));
+  const exercises = buildSessionExercises(session, sets);
   const done = sets.filter((s) => s.completed && !s.isWarmup);
   return {
     session,
-    exercises,
+    exercises: applyExerciseOrder(exercises, session.exerciseOrder),
     cardio,
     summary: {
       workingSets: done.length,
@@ -692,16 +876,19 @@ function startedOnPhone(body: Record<string, unknown>) {
   const template = body.templateId != null ? get<{ id: number }>('SELECT id FROM workout_templates WHERE id = ?', int(body.templateId, 'templateId', { min: 1 })) : undefined;
   const slots = new Set(template ? all<{ id: number }>('SELECT id FROM template_exercises WHERE template_id = ?', template.id).map((r) => r.id) : []);
   const date = body.date != null && body.date !== '' ? day(body.date) : localDay();
+  // The phone's card order, when it sends a valid one; anything malformed is simply left out (template order).
+  const exerciseOrder = cleanExerciseOrder(body.exerciseOrder);
   const setIds: number[] = [];
   const id = tx(() => {
     const { lastInsertRowid } = run(
-      'INSERT INTO workout_sessions (template_id, template_code, template_name, session_date, started_at, completed_at, notes) VALUES (?, ?, ?, ?, ?, NULL, ?)',
+      'INSERT INTO workout_sessions (template_id, template_code, template_name, session_date, started_at, completed_at, notes, exercise_order) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)',
       template?.id ?? null,
       str(body.templateCode, 'templateCode', 10),
       str(body.templateName, 'templateName', 80) || 'Free workout',
       date,
       phoneTime(body.startedAt, 'startedAt', Date.now() - 14 * 86_400_000),
       str(body.notes, 'notes', 1000),
+      exerciseOrder ? JSON.stringify(exerciseOrder) : '',
     );
     for (const s of planned) {
       const { templateExerciseId, ...set } = s;
@@ -737,6 +924,7 @@ export function updateSession(id: number, body: Record<string, unknown>) {
  * place (the sets keep `templateExerciseId`), the template itself is not changed. Swapping back to the template's
  * exercise undoes it. Body: { from, to, templateExerciseId?, sets? } (no templateExerciseId: an extra exercise).
  * `sets`: the weight and reps planned on the phone (static/js/gym-store.js), so what stood there is what is kept.
+ * The workout's own exercise order (`exercise_order`), when it has one, follows the swap.
  */
 export function swapExercise(sessionId: number, body: Record<string, unknown>) {
   const session = getSessionRow(sessionId);
@@ -756,6 +944,17 @@ export function swapExercise(sessionId: number, body: Record<string, unknown>) {
   const args: Param[] = slot ? [sessionId, from, slot.id] : [sessionId, from];
   tx(() => {
     let ids = all<{ id: number }>(`SELECT id FROM workout_sets WHERE ${match} ORDER BY set_number, id`, ...args).map((r) => r.id);
+    // Before anything changes: the entry of the workout's own order that shows the card being swapped (if listed).
+    // Positional matching (see applyExerciseOrder) tells cards with the same name apart.
+    const at = session.exerciseOrder.length
+      ? orderIndexOf(sessionExercisesInTemplateOrder(session), session.exerciseOrder, (ex) => {
+          if (slot) {
+            if (ex.templateExerciseId !== slot.id) return false;
+            return ids.length ? ex.sets.some((x) => ids.includes(x.id)) : ex.name.toLowerCase() === from.toLowerCase();
+          }
+          return ex.templateExerciseId === 0 && ex.swappedFrom === null && (ids.length ? ex.sets.some((x) => ids.includes(x.id)) : ex.name.toLowerCase() === from.toLowerCase());
+        })
+      : -1;
     if (!ids.length) {
       if (!slot) throw notFound(`no unfinished sets of ${from} in this workout`);
       // Nothing planned yet (started without prefill, or every set done): plan the rest of the target.
@@ -784,7 +983,33 @@ export function swapExercise(sessionId: number, body: Record<string, unknown>) {
       const reps = p.readyToProgress ? target.repMin : (prev[i]?.reps ?? prev[prev.length - 1]?.reps ?? null);
       run('UPDATE workout_sets SET exercise_name = ?, template_exercise_id = ?, set_number = ?, weight_kg = ?, reps = ?, is_warmup = 0 WHERE id = ?', to, slot?.id ?? null, base + i + 1, planned[i] ? planned[i].weightKg : p.suggestedWeightKg, planned[i] ? planned[i].reps : reps, setId);
     });
+    // A custom card order of this workout follows the swap: the new name takes the swapped card's place in the order
+    // when no set of it is left under the old name, else (sets already done stay) it is listed right after it.
+    const order = session.exerciseOrder;
+    if (order.length && at >= 0) {
+      const left = slot
+        ? Number(get<{ n: number }>('SELECT COUNT(*) AS n FROM workout_sets WHERE session_id = ? AND exercise_name = ? COLLATE NOCASE AND (template_exercise_id = ? OR template_exercise_id IS NULL)', sessionId, from, slot.id)?.n ?? 0)
+        : Number(get<{ n: number }>('SELECT COUNT(*) AS n FROM workout_sets WHERE session_id = ? AND exercise_name = ? COLLATE NOCASE AND template_exercise_id IS NULL', sessionId, from)?.n ?? 0);
+      const next = left === 0 ? renameInOrder(order, at, to) : insertAfterInOrder(order, at, to);
+      if (JSON.stringify(next) !== JSON.stringify(order)) run('UPDATE workout_sessions SET exercise_order = ? WHERE id = ?', JSON.stringify(next), sessionId);
+    }
   });
+  return sessionDetail(sessionId);
+}
+
+/**
+ * Reorder the exercise cards of a workout in progress, in this workout only (the template is not changed). Body:
+ * { order: string[] } — 1–100 exercise names (max 120 characters each, trimmed; repeats kept). Each entry takes the
+ * first card not placed yet with that name (case-insensitively), so cards sharing a name are ordered positionally;
+ * entries that match no card are ignored. Listed exercises come first in that order; any not listed follow in their
+ * previous relative order, renumbered `sortOrder` 0…n-1. A finished workout's order is fixed (409).
+ */
+export function reorderSessionExercises(sessionId: number, body: Record<string, unknown>) {
+  const session = getSessionRow(sessionId);
+  if (session.completedAt) throw new HttpError(409, 'This workout is already finished');
+  const order = cleanExerciseOrder(body.order);
+  if (!order) throw new HttpError(400, 'order must be a non-empty list of exercise names');
+  run('UPDATE workout_sessions SET exercise_order = ? WHERE id = ?', JSON.stringify(order), sessionId);
   return sessionDetail(sessionId);
 }
 
@@ -842,7 +1067,26 @@ export function updateSet(id: number, body: Record<string, unknown>): WorkoutSet
 }
 
 export function deleteSet(id: number): void {
-  if (!run('DELETE FROM workout_sets WHERE id = ?', id).changes) throw notFound('no such set');
+  tx(() => {
+    const set = get<{ session_id: number; exercise_name: string }>('SELECT session_id, exercise_name FROM workout_sets WHERE id = ?', id);
+    if (!set) throw notFound('no such set');
+    run('DELETE FROM workout_sets WHERE id = ?', id);
+    // When the last set of an extra exercise (one not in the workout's template) goes, its name leaves the workout's
+    // own exercise order too: adding that exercise again later appends it at the end, as the app does.
+    const session = get<{ completed_at: string | null; template_id: number | null; exercise_order: string }>(
+      'SELECT completed_at, template_id, exercise_order FROM workout_sessions WHERE id = ?',
+      set.session_id,
+    );
+    if (!session || session.completed_at != null || !session.exercise_order) return;
+    const key = set.exercise_name.trim().toLowerCase();
+    const order = parseExerciseOrder(session.exercise_order);
+    if (!order.some((n) => n.trim().toLowerCase() === key)) return;
+    const remaining = Number(get<{ n: number }>('SELECT COUNT(*) AS n FROM workout_sets WHERE session_id = ? AND exercise_name = ? COLLATE NOCASE', set.session_id, set.exercise_name)?.n ?? 0);
+    if (remaining > 0) return;
+    if (session.template_id != null && get('SELECT id FROM template_exercises WHERE template_id = ? AND name = ? COLLATE NOCASE LIMIT 1', session.template_id, set.exercise_name)) return;
+    const next = order.filter((n) => n.trim().toLowerCase() !== key);
+    run('UPDATE workout_sessions SET exercise_order = ? WHERE id = ?', next.length ? JSON.stringify(next) : '', set.session_id);
+  });
 }
 
 export function addCardio(sessionId: number, body: Record<string, unknown>): Cardio {
@@ -876,15 +1120,15 @@ export function history(limit = 20) {
      ORDER BY ws.session_date DESC, ws.completed_at DESC, ws.id DESC LIMIT ?`,
     Math.max(1, Math.min(200, limit)),
   ).map((r) => {
-    const x = toApi<Session & { workingSets: number; volumeKg: number; cardioMin: number }>(r);
-    return { ...x, volumeKg: Math.round(Number(x.volumeKg)) };
+    const { exerciseOrder, ...x } = toApi<SessionRow & { workingSets: number; volumeKg: number; cardioMin: number }>(r);
+    return { ...x, exerciseOrder: parseExerciseOrder(exerciseOrder), volumeKg: Math.round(Number(x.volumeKg)) };
   });
 }
 
 /** The latest session (active or completed) dated `date`, if any. */
 export function latestSessionOn(date: string): Session | null {
   const r = get('SELECT * FROM workout_sessions WHERE session_date = ? ORDER BY started_at DESC, id DESC LIMIT 1', date);
-  return r ? toApi<Session>(r) : null;
+  return r ? sessionFromRow(r) : null;
 }
 
 /** A completed, empty session for cardio done without lifting (one INSERT, so callers can wrap it in a transaction). */

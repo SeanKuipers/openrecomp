@@ -293,6 +293,8 @@ api.delete('/api/workouts/sessions/:id', (ctx) => {
 });
 /** "Machine busy": swap an exercise for another in this workout only (the template is not changed). */
 api.post('/api/workouts/sessions/:id/swap-exercise', async (ctx) => workouts.swapExercise(id(ctx.params.id, 'session'), await ctx.body()));
+/** Reorder the exercise cards of a workout in progress, this workout only (the template is not changed). */
+api.post('/api/workouts/sessions/:id/reorder-exercises', async (ctx) => workouts.reorderSessionExercises(id(ctx.params.id, 'session'), await ctx.body()));
 api.post('/api/workouts/sessions/:id/sets', async (ctx) => created(ctx, workouts.addSet(id(ctx.params.id, 'session'), await ctx.body())));
 api.patch('/api/workouts/sets/:setId', async (ctx) => workouts.updateSet(id(ctx.params.setId, 'set'), await ctx.body()));
 api.delete('/api/workouts/sets/:setId', (ctx) => {

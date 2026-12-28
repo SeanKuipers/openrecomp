@@ -6,10 +6,12 @@ import { addDays, del, get, patch, post } from '../api.js';
 import { buildQuery, busy, card, confirmTap, dateDay, empty, exerciseGuide, field, fmt, h, icon, numVal, openSheet, plural, relDay, toast, toastError, unitInput } from '../dom.js';
 import { loadGym, startWorkout } from '../gym-store.js';
 import { alternativesFor, balanceCard, equipmentOf, MUSCLES, muscleStrip } from '../muscles.js';
+import { attachReorder, moveIndex } from '../reorder.js';
 import { openTrend, strengthCard } from '../strength.js';
 
 const openTemplates = new Set(); // template ids expanded (kept across re-renders)
 const openExercises = new Set(); // exercise ids expanded in their template
+const reorderingTemplates = new Set(); // template ids with a reorder save in flight
 let editing = null; // exercise id with its edit form open
 let adding = null; // template id with its add-exercise form open
 let renaming = null; // template id with its rename form open
@@ -19,10 +21,19 @@ const setsText = (sets) => sets.filter((x) => !x.isWarmup).map((x) => `${w(x.wei
 
 export default async function render(ctx) {
   let data = await loadGym(ctx.today);
+  const dragCleanups = []; // stop functions for the drag listeners of the current render
+  const clearDrag = () => dragCleanups.splice(0).forEach((stop) => stop());
+  ctx.onCleanup(clearDrag);
 
   async function reload() {
     data = await loadGym(ctx.today);
     draw();
+  }
+
+  /** Keyboard reorder: put focus back on the moved exercise's drag handle after the list was redrawn. */
+  function focusDragHandle(templateId, exId, when) {
+    if (!when || exId == null) return;
+    ctx.root.querySelector(`[data-template-id="${templateId}"] .gy-tex[data-ex-id="${exId}"] [data-drag-handle]`)?.focus();
   }
 
   /** Start a template's workout, or an empty one. Works without signal. */
@@ -854,11 +865,21 @@ export default async function render(ctx) {
       ex.readyToProgress && h('span', { class: 'badge protein' }, icon('trendUp'), 'Ready'),
       icon(open ? 'chevronUp' : 'chevronDown', 'gy-chev'),
     );
-    if (!open) return h('div', { class: ['gy-tex', ex.readyToProgress && 'ready'] }, head);
+    const saving = reorderingTemplates.has(t.id);
+    const top =
+      t.exercises.length > 1
+        ? h(
+            'div',
+            { class: 'gy-tex-row' },
+            h('button', { type: 'button', class: 'btn btn-ghost btn-sm btn-icon gy-drag-handle', 'data-drag-handle': '1', 'aria-label': `Reorder ${ex.name}`, 'aria-keyshortcuts': 'ArrowUp ArrowDown', title: 'Drag or use arrow keys to reorder', disabled: saving }, icon('grip')),
+            head,
+          )
+        : head;
+    if (!open) return h('div', { class: ['gy-tex', ex.readyToProgress && 'ready'], 'data-ex-id': ex.id }, top);
     return h(
       'div',
-      { class: ['gy-tex open', ex.readyToProgress && 'ready'] },
-      head,
+      { class: ['gy-tex open', ex.readyToProgress && 'ready'], 'data-ex-id': ex.id },
+      top,
       exerciseFacts(ex),
       alternativesInlineStrip(t, ex),
       h(
@@ -881,8 +902,8 @@ export default async function render(ctx) {
           'Edit',
         ),
         h('span', { class: 'spacer' }),
-        h('button', { type: 'button', class: 'btn btn-ghost btn-sm btn-icon', 'aria-label': `Move ${ex.name} up`, disabled: idx === 0, onclick: move(-1) }, icon('chevronUp')),
-        h('button', { type: 'button', class: 'btn btn-ghost btn-sm btn-icon', 'aria-label': `Move ${ex.name} down`, disabled: idx === ids.length - 1, onclick: move(1) }, icon('chevronDown')),
+        h('button', { type: 'button', class: 'btn btn-ghost btn-sm btn-icon', 'aria-label': `Move ${ex.name} up`, disabled: saving || idx === 0, onclick: move(-1) }, icon('chevronUp')),
+        h('button', { type: 'button', class: 'btn btn-ghost btn-sm btn-icon', 'aria-label': `Move ${ex.name} down`, disabled: saving || idx === ids.length - 1, onclick: move(1) }, icon('chevronDown')),
         h(
           'button',
           {
@@ -978,16 +999,67 @@ export default async function render(ctx) {
       ),
       icon(open ? 'chevronUp' : 'chevronDown', 'gy-chev'),
     );
-    if (!open) return h('section', { class: 'card gy-tpl' }, head);
+    if (!open) return h('section', { class: 'card gy-tpl', 'data-template-id': t.id }, head);
 
     const startBtn = h('button', { type: 'button', class: 'btn btn-sm' }, icon('play'), 'Start');
     startBtn.addEventListener('click', () => start(t.id, startBtn));
+    const list = h('div', { class: 'gy-tex-list' }, t.exercises.length ? t.exercises.map((ex, i) => exerciseItem(t, ex, i)) : h('p', { class: 'small muted' }, 'No exercises yet.'));
+    if (t.exercises.length > 1) {
+      dragCleanups.push(
+        attachReorder(list, {
+          itemSelector: ':scope > .gy-tex',
+          handleSelector: '[data-drag-handle]',
+          isDisabled: () => reorderingTemplates.has(t.id),
+          onReorder: async (from, to, meta) => {
+            if (reorderingTemplates.has(t.id)) {
+              // A save is still in flight: show the order it is saving, and keep keyboard focus on the same item.
+              const stay = meta?.via === 'keyboard' ? t.exercises[from]?.id : null;
+              draw();
+              focusDragHandle(t.id, stay, stay != null);
+              return;
+            }
+            reorderingTemplates.add(t.id);
+            const prev = [...t.exercises];
+            const moved = prev[from];
+            const viaKeyboard = meta?.via === 'keyboard';
+            // Show the new order at once, then save it; put it back only if the server refuses the save itself.
+            const order = moveIndex(t.exercises, from, to);
+            const ids = order.map((e) => e.id);
+            t.exercises = order;
+            draw();
+            focusDragHandle(t.id, moved?.id, viaKeyboard);
+            try {
+              await patch(`/api/workouts/templates/${t.id}`, { exerciseOrder: ids });
+            } catch (err) {
+              reorderingTemplates.delete(t.id);
+              t.exercises = prev;
+              draw();
+              focusDragHandle(t.id, moved?.id, viaKeyboard);
+              toastError(err);
+              return;
+            }
+            try {
+              const fresh = await loadGym(ctx.today);
+              // A kept copy from this phone can still hold the old order: never let a stale answer undo the save.
+              if (!fresh.fromPhone) data = fresh;
+            } catch {
+              /* the save went through: keep showing the new order even if the reload failed */
+            }
+            reorderingTemplates.delete(t.id);
+            if (ctx.alive()) {
+              draw();
+              focusDragHandle(t.id, moved?.id, viaKeyboard);
+            }
+          },
+        }),
+      );
+    }
     return h(
       'section',
-      { class: 'card gy-tpl open' },
+      { class: 'card gy-tpl open', 'data-template-id': t.id },
       head,
       renaming === t.id ? renameForm(t) : null,
-      h('div', { class: 'gy-tex-list' }, t.exercises.length ? t.exercises.map((ex, i) => exerciseItem(t, ex, i)) : h('p', { class: 'small muted' }, 'No exercises yet.')),
+      list,
       adding === t.id
         ? exerciseForm(t, null)
         : h(
@@ -1210,6 +1282,7 @@ export default async function render(ctx) {
   }
 
   function draw() {
+    clearDrag();
     expanded.clear();
     ctx.root.replaceChildren(...[
       h('div', { class: 'page-head' }, h('h1', {}, 'Gym'), h('span', { class: 'spacer' }), data.activeSession ? weekRow() : null),

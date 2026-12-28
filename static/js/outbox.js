@@ -16,7 +16,7 @@ const KEY = (id) => `recomp.outbox.${id}`;
 const TIMEOUT = 12_000;
 const RETRY = [3_000, 6_000, 12_000, 25_000];
 const MAX_IDS = 600;
-const WORKOUT = /\/sessions\/-?\d+(\/swap-exercise)?$/;
+const WORKOUT = /\/sessions\/-?\d+(\/(swap-exercise|reorder-exercises))?$/;
 
 let account = null;
 let memory = null; // used when the phone refuses localStorage (full, private mode)
@@ -103,7 +103,7 @@ export function send(method, path, body, { temp, temps, setTemps } = {}) {
         flush();
         return op.key;
       }
-      // Finishing a workout removes its open sets, and a swap plans them anew: nothing moves from one side of that to the other.
+      // Finishing a workout removes its open sets, and a swap or reorder plans them anew: nothing moves from one side of that to the other.
       if (WORKOUT.test(op.path) || WORKOUT.test(path)) break;
     }
   }

@@ -23,7 +23,7 @@ const PRECACHE = [
   '/static/app.js',
   '/static/icon.svg',
   '/manifest.webmanifest',
-  ...['api', 'charts', 'day-store', 'dom', 'groceries', 'gym-store', 'hydration', 'meal-text', 'muscles', 'outbox', 'player', 'recorder', 'strength', 'supplements', 'timer', 'wearable'].map((m) => `/static/js/${m}.js`),
+  ...['api', 'charts', 'day-store', 'dom', 'groceries', 'gym-store', 'hydration', 'meal-text', 'muscles', 'outbox', 'player', 'recorder', 'reorder', 'strength', 'supplements', 'timer', 'wearable'].map((m) => `/static/js/${m}.js`),
   ...['admin', 'body', 'checkin', 'food', 'health', 'pantry', 'settings', 'shopping', 'today', 'workout', 'workouts'].map((v) => `/static/js/views/${v}.js`),
 ];
 /** How long the server may take for a page before the kept app shell is shown instead. */
