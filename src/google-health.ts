@@ -506,13 +506,55 @@ type DayPatch = {
   activeZoneMin?: number;
   caloriesKcal?: number;
   weightKg?: number;
-  /** Internal tie-breaker so main sleep or longest sleep wins per day. */
-  _sleepMain?: boolean;
-  _sleepWeight?: number;
   _weightTime?: string;
 };
 
-function parseSleepPoint(dp: JsonObj, tz: string): { day: string; patch: DayPatch } | null {
+type SleepSession = {
+  day: string;
+  sleepMinutes: number;
+  sleepDeepMin: number | null;
+  sleepRemMin: number | null;
+  sleepLightMin: number | null;
+  sleepAwakeMin: number | null;
+  sleepStart: string | null;
+  sleepEnd: string | null;
+  startMs: number | null;
+  endMs: number | null;
+  mainSleep: boolean;
+};
+
+const SLEEP_OVERLAP_MIN_MS = 5 * 60_000;
+const SLEEP_CLUSTER_GAP_MS = 3 * 60 * 60_000;
+
+/** Parses an RFC 3339 timestamp or local civil datetime string (in `tz`) to UTC epoch ms. */
+function parseTimestampMs(raw: unknown, tz: string): number | null {
+  if (typeof raw !== 'string') return null;
+  if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)) {
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(raw);
+  if (!m) return null;
+  const wallUtc = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] ?? 0));
+  const offsetAt = (ms: number): number => {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(ms);
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+    return Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second')) - ms;
+  };
+  const approx = wallUtc - offsetAt(wallUtc);
+  return wallUtc - offsetAt(approx);
+}
+
+function parseSleepPoint(dp: JsonObj, tz: string): SleepSession | null {
   const sl = (dp.sleep ?? dp) as JsonObj;
   const iv = (sl.interval ?? dp.interval) as JsonObj | undefined;
   const day = extractDay(iv?.civilEndTime ?? iv?.endTime, tz) ?? itemDay(dp, tz, true);
@@ -563,20 +605,97 @@ function parseSleepPoint(dp: JsonObj, tz: string): { day: string; patch: DayPatc
   if (awake == null) awake = intOf(summary.minutesAwake);
   const sleepStart = typeof iv?.civilStartTime === 'string' ? iv.civilStartTime : typeof iv?.startTime === 'string' ? iv.startTime : null;
   const sleepEnd = typeof iv?.civilEndTime === 'string' ? iv.civilEndTime : typeof iv?.endTime === 'string' ? iv.endTime : null;
+  const startMs = parseTimestampMs(iv?.startTime, tz) ?? parseTimestampMs(iv?.civilStartTime, tz);
+  const endMs = parseTimestampMs(iv?.endTime, tz) ?? parseTimestampMs(iv?.civilEndTime, tz);
 
   return {
     day,
-    patch: {
-      sleepMinutes: asleep,
-      ...(deep != null ? { sleepDeepMin: deep } : {}),
-      ...(rem != null ? { sleepRemMin: rem } : {}),
-      ...(light != null ? { sleepLightMin: light } : {}),
-      ...(awake != null ? { sleepAwakeMin: awake } : {}),
-      sleepStart,
-      sleepEnd,
-      _sleepMain: meta.mainSleep === true,
-      _sleepWeight: asleep,
-    },
+    sleepMinutes: asleep,
+    sleepDeepMin: deep,
+    sleepRemMin: rem,
+    sleepLightMin: light,
+    sleepAwakeMin: awake,
+    sleepStart,
+    sleepEnd,
+    startMs,
+    endMs,
+    mainSleep: meta.mainSleep === true,
+  };
+}
+
+function sessionsOverlap(a: SleepSession, b: SleepSession): boolean {
+  if (a.startMs != null && a.endMs != null && a.endMs > a.startMs && b.startMs != null && b.endMs != null && b.endMs > b.startMs) {
+    const overlapMs = Math.min(a.endMs, b.endMs) - Math.max(a.startMs, b.startMs);
+    if (overlapMs <= 0) return false;
+    const shorterMs = Math.min(a.endMs - a.startMs, b.endMs - b.startMs);
+    return overlapMs > SLEEP_OVERLAP_MIN_MS || overlapMs >= shorterMs * 0.25;
+  }
+  return a.sleepMinutes === b.sleepMinutes && a.sleepStart === b.sleepStart && a.sleepEnd === b.sleepEnd;
+}
+
+/**
+ * Merges all non-overlapping sleep sessions for a single calendar day (split nights + naps)
+ * to match Google Health's daily total, while scoping sleepStart/sleepEnd to the overnight cluster.
+ */
+function mergeSleepSessions(sessions: SleepSession[]): DayPatch | null {
+  if (!sessions.length) return null;
+  const hasStages = (s: SleepSession) => s.sleepDeepMin != null || s.sleepRemMin != null || s.sleepLightMin != null;
+  const prioritized = [...sessions].sort(
+    (a, b) =>
+      Number(b.mainSleep) - Number(a.mainSleep) ||
+      b.sleepMinutes - a.sleepMinutes ||
+      Number(hasStages(b)) - Number(hasStages(a)) ||
+      (a.startMs ?? Infinity) - (b.startMs ?? Infinity),
+  );
+
+  const kept: SleepSession[] = [];
+  for (const s of prioritized) {
+    if (!kept.some((k) => sessionsOverlap(k, s))) kept.push(s);
+  }
+  if (!kept.length) return null;
+
+  const sumOpt = (pick: (s: SleepSession) => number | null): number | undefined => {
+    let total = 0;
+    let found = false;
+    for (const s of kept) {
+      const v = pick(s);
+      if (v != null) {
+        total += v;
+        found = true;
+      }
+    }
+    return found ? total : undefined;
+  };
+
+  const anchor = kept[0]!;
+  let sleepStart = anchor.sleepStart;
+  let sleepEnd = anchor.sleepEnd;
+  const timed = kept
+    .filter((s): s is SleepSession & { startMs: number; endMs: number } => s.startMs != null && s.endMs != null && s.endMs > s.startMs)
+    .sort((a, b) => a.startMs - b.startMs);
+  const anchorIdx = timed.indexOf(anchor as SleepSession & { startMs: number; endMs: number });
+  if (anchorIdx >= 0) {
+    let lo = anchorIdx;
+    let hi = anchorIdx;
+    while (lo > 0 && timed[lo]!.startMs - timed[lo - 1]!.endMs <= SLEEP_CLUSTER_GAP_MS) lo--;
+    while (hi < timed.length - 1 && timed[hi + 1]!.startMs - timed[hi]!.endMs <= SLEEP_CLUSTER_GAP_MS) hi++;
+    sleepStart = timed[lo]!.sleepStart;
+    sleepEnd = timed[hi]!.sleepEnd;
+  }
+
+  const sleepDeepMin = sumOpt((s) => s.sleepDeepMin);
+  const sleepRemMin = sumOpt((s) => s.sleepRemMin);
+  const sleepLightMin = sumOpt((s) => s.sleepLightMin);
+  const sleepAwakeMin = sumOpt((s) => s.sleepAwakeMin);
+
+  return {
+    sleepMinutes: kept.reduce((acc, s) => acc + s.sleepMinutes, 0),
+    ...(sleepDeepMin != null ? { sleepDeepMin } : {}),
+    ...(sleepRemMin != null ? { sleepRemMin } : {}),
+    ...(sleepLightMin != null ? { sleepLightMin } : {}),
+    ...(sleepAwakeMin != null ? { sleepAwakeMin } : {}),
+    sleepStart,
+    sleepEnd,
   };
 }
 
@@ -697,22 +816,23 @@ export async function syncNow(opts: { days?: number; stepsOnly?: boolean; now?: 
       counts.activeZoneMin++;
     }
 
-    // 4. Sleep (session list; wake-up day = calendar day)
+    // 4. Sleep (session list; wake-up day = calendar day; merges split nights + naps)
     const sleepFilter = `sleep.interval.end_time >= "${addDays(from, -1)}T00:00:00Z"`;
     const sleepRes = await fetchDataPoints('sleep', sleepFilter, state);
     if (!sleepRes.ok && sleepRes.error) warnings.push(sleepRes.error);
+    const sleepByDay = new Map<string, SleepSession[]>();
     for (const item of sleepRes.items) {
       const parsed = parseSleepPoint(item, tz);
       if (!parsed || !inRange(parsed.day)) continue;
-      const existing = touch(parsed.day);
-      const replace =
-        existing.sleepMinutes == null ||
-        (parsed.patch._sleepMain && !existing._sleepMain) ||
-        (parsed.patch._sleepMain === existing._sleepMain && (parsed.patch._sleepWeight ?? 0) > (existing._sleepWeight ?? 0));
-      if (replace) {
-        if (existing.sleepMinutes == null) counts.sleep++;
-        Object.assign(existing, parsed.patch);
-      }
+      let list = sleepByDay.get(parsed.day);
+      if (!list) sleepByDay.set(parsed.day, (list = []));
+      list.push(parsed);
+    }
+    for (const [day, sessions] of sleepByDay) {
+      const merged = mergeSleepSessions(sessions);
+      if (!merged) continue;
+      Object.assign(touch(day), merged);
+      counts.sleep++;
     }
 
     // 5. Daily resting heart rate

@@ -103,11 +103,19 @@ function startMockGoogle(): Promise<string> {
       if (url.pathname === '/v4/users/me/dataTypes/sleep/dataPoints') {
         return sendJson(200, {
           dataPoints: [
-            // A short nap on TODAY should NOT beat mainSleep
+            // Afternoon nap on TODAY sums into daily total without stretching the overnight window
             {
               sleep: {
                 interval: { civilStartTime: `${TODAY}T14:00:00`, civilEndTime: `${TODAY}T14:35:00` },
                 summary: { minutesAsleep: '30', minutesAwake: '5' },
+                metadata: { mainSleep: false },
+              },
+            },
+            // Overlapping duplicate on TODAY must NOT be double-counted
+            {
+              sleep: {
+                interval: { startTime: `${YESTERDAY}T22:15:00Z`, endTime: `${TODAY}T05:50:00Z` },
+                summary: { minutesAsleep: '420', minutesAwake: '30' },
                 metadata: { mainSleep: false },
               },
             },
@@ -122,6 +130,39 @@ function startMockGoogle(): Promise<string> {
                     { type: 'REM', minutes: '112' },
                     { type: 'LIGHT', minutes: '225' },
                     { type: 'AWAKE', minutes: '33' },
+                  ],
+                },
+                metadata: { mainSleep: true },
+              },
+            },
+            // Split night on YESTERDAY (~1h awake gap between two sessions) merges into full night
+            {
+              sleep: {
+                interval: { startTime: `${YESTERDAY}T00:05:00Z`, endTime: `${YESTERDAY}T04:10:00Z` },
+                summary: {
+                  minutesAsleep: '235',
+                  minutesAwake: '10',
+                  stagesSummary: [
+                    { type: 'DEEP', minutes: '45' },
+                    { type: 'REM', minutes: '55' },
+                    { type: 'LIGHT', minutes: '135' },
+                    { type: 'AWAKE', minutes: '10' },
+                  ],
+                },
+                metadata: { mainSleep: false },
+              },
+            },
+            {
+              sleep: {
+                interval: { startTime: `${YESTERDAY}T05:15:00Z`, endTime: `${YESTERDAY}T09:56:00Z` },
+                summary: {
+                  minutesAsleep: '270',
+                  minutesAwake: '11',
+                  stagesSummary: [
+                    { type: 'DEEP', minutes: '40' },
+                    { type: 'REM', minutes: '70' },
+                    { type: 'LIGHT', minutes: '160' },
+                    { type: 'AWAKE', minutes: '11' },
                   ],
                 },
                 metadata: { mainSleep: true },
@@ -264,10 +305,22 @@ test('Google Health: status, OAuth connect with PKCE + state cookie, callback se
   const wear = await call('GET', `/api/wearable?days=7&date=${TODAY}`);
   assert.equal(wear.status, 200);
   assert.equal(wear.data.today.steps, 6420);
-  assert.equal(wear.data.today.sleepMinutes, 432, 'mainSleep wins over afternoon nap');
+  assert.equal(wear.data.today.sleepMinutes, 462, 'mainSleep + afternoon nap summed; overlapping duplicate ignored');
   assert.equal(wear.data.today.sleepDeepMin, 95);
   assert.equal(wear.data.today.sleepRemMin, 112);
   assert.equal(wear.data.today.sleepLightMin, 225);
+  assert.equal(wear.data.today.sleepAwakeMin, 38);
+  assert.equal(wear.data.today.sleepStart, `${YESTERDAY}T22:10:00Z`, 'afternoon nap does not stretch overnight window');
+  assert.equal(wear.data.today.sleepEnd, `${TODAY}T05:55:00Z`, 'afternoon nap does not stretch overnight window');
+  const yWear = wear.data.entries.find((e: any) => e.logDate === YESTERDAY);
+  assert.ok(yWear);
+  assert.equal(yWear.sleepMinutes, 505, 'split-night sessions merge into full night total');
+  assert.equal(yWear.sleepDeepMin, 85);
+  assert.equal(yWear.sleepRemMin, 125);
+  assert.equal(yWear.sleepLightMin, 295);
+  assert.equal(yWear.sleepAwakeMin, 21);
+  assert.equal(yWear.sleepStart, `${YESTERDAY}T00:05:00Z`, 'split-night window spans first block start');
+  assert.equal(yWear.sleepEnd, `${YESTERDAY}T09:56:00Z`, 'split-night window spans second block end');
   assert.equal(wear.data.today.restingHr, 55);
   assert.equal(wear.data.today.hrvMs, 48.6);
   assert.equal(wear.data.today.spo2Pct, 97.4);
@@ -283,9 +336,9 @@ test('Google Health: status, OAuth connect with PKCE + state cookie, callback se
   const dash = await call('GET', `/api/dashboard?date=${TODAY}&hour=14`);
   assert.equal(dash.data.steps.today, 6420);
   assert.equal(dash.data.wearable.connected, true);
-  assert.equal(dash.data.wearable.today.sleepMinutes, 432);
+  assert.equal(dash.data.wearable.today.sleepMinutes, 462);
   const ci = await call('GET', `/api/checkin?date=${TODAY}`);
-  assert.equal(ci.data.wearable.current.sleepMinutes, 432);
+  assert.equal(ci.data.wearable.current.sleepMinutes, 484);
   assert.equal(ci.data.wearable.current.restingHr, 56);
 });
 
@@ -341,7 +394,7 @@ test('Google Health: disconnect revokes token and keeps synced wearable history'
   // Synced wearable history remains intact
   const wear = await call('GET', `/api/wearable?days=7&date=${TODAY}`);
   assert.equal(wear.data.connected, false);
-  assert.equal(wear.data.today.sleepMinutes, 432);
+  assert.equal(wear.data.today.sleepMinutes, 462);
 });
 
 test('GET /privacy: public CSP-clean privacy policy for Google OAuth Branding', async () => {
